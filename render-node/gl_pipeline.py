@@ -19,9 +19,11 @@ explicit Milestone-1 task (Pi 4 vs Pi 5).
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import os
 import sys
+import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -110,6 +112,12 @@ class KmsDisplay:
     def queue_flip(self):
         return self._backend.queue_flip()
 
+    def queue_next(self):
+        self._backend.queue_next()
+
+    def settle(self):
+        self._backend.settle()
+
     def poll_flip(self):
         return self._backend.poll_flip()
 
@@ -173,6 +181,8 @@ class GLStage:
         self._entry = None
         self._video_region = None
         self._pattern = 0
+        self._panel, self._panel_vbo = False, None
+        self._black_tex, self._black_peak, self._black_toe = None, 0.0, 0.0
         self._pattern_color = (1.0, 0.0, 0.0)
 
     # ---- GL setup --------------------------------------------------------
@@ -257,7 +267,8 @@ class GLStage:
         for name in ("u_tex", "u_blend_left", "u_blend_right", "u_blend_top",
                      "u_blend_bottom", "u_black_lift", "u_gain", "u_gamma",
                      "u_lift", "u_pattern", "u_pattern_color", "u_tex_size", "u_tile_region",
-                     "u_chroma", "u_nv12", "u_yuv_matrix", "u_yuv_offset", "u_wrap"):
+                     "u_chroma", "u_nv12", "u_yuv_matrix", "u_yuv_offset", "u_wrap",
+                     "u_black_map", "u_black_peak", "u_black_toe", "u_out_size"):
             self._loc[name] = gl.glGetUniformLocation(self.prog, name)
 
     def _setup_preview_fbo(self):
@@ -296,13 +307,43 @@ class GLStage:
         gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_DYNAMIC_DRAW)
         self.index_count = len(idx)
 
+    def set_black_map(self, black):
+        """Texture with the light to add per projector pixel; empty switches it off."""
+        gl = self.gl
+        self._black_peak = 0.0
+        if not black:
+            return
+        pixels = zlib.decompress(base64.b64decode(black["data"]))
+        channels = black.get("channels", 1)
+        layout = gl.GL_RGB if channels == 3 else gl.GL_LUMINANCE
+        if len(pixels) != black["cols"] * black["rows"] * channels:
+            raise ValueError("black map does not match its dimensions")
+        if black.get("filter") == "up":                      # each row is the difference to the one above
+            import numpy as np
+            rows = np.frombuffer(pixels, np.uint8).reshape(black["rows"], -1)
+            pixels = np.cumsum(rows, axis=0, dtype=np.uint8).tobytes()
+        if self._black_tex is None:
+            self._black_tex = gl.glGenTextures(1)
+        gl.glActiveTexture(gl.GL_TEXTURE2)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self._black_tex)
+        for name, value in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR),
+                            (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, name, value)
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, layout, black["cols"], black["rows"], 0,
+                        layout, gl.GL_UNSIGNED_BYTE, pixels)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        self._black_peak, self._black_toe = float(black["peak"]), float(black.get("toe", 0.0))
+
     def set_video_region(self, region):
         self._video_region = region
         if self._entry:
             self.set_entry(self._entry)
 
-    def set_pattern(self, kind: str, on: bool, color=(1.0, 0.0, 0.0)):
+    def set_pattern(self, kind: str, on: bool, color=(1.0, 0.0, 0.0), panel=False):
+        """panel: over every pixel of the projector, without warp and soft edges."""
         self._pattern = PATTERN_IDS.get(kind, 0) if on else 0
+        self._panel = bool(panel and self._pattern)
         self._pattern_color = color
 
     # ---- frame upload + draw --------------------------------------------
@@ -363,6 +404,10 @@ class GLStage:
 
         gl.glUniform1i(self._loc["u_tex"], 0)
         gl.glUniform1i(self._loc["u_chroma"], 1)
+        gl.glUniform1i(self._loc["u_black_map"], 2)
+        gl.glUniform1f(self._loc["u_black_peak"], self._black_peak)
+        gl.glUniform1f(self._loc["u_black_toe"], self._black_toe)
+        gl.glUniform2f(self._loc["u_out_size"], *(float(v) for v in gl.glGetIntegerv(gl.GL_VIEWPORT)[2:4]))
         gl.glUniform1i(self._loc["u_nv12"], int(self._nv12))
         gl.glUniform1i(self._loc["u_wrap"], int(e.get("source_region", {}).get("wrap", False) and self._video_region is None))
         gl.glUniform3f(self._loc["u_yuv_offset"], *self._yuv_offset)
@@ -392,16 +437,31 @@ class GLStage:
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.tex)
         gl.glActiveTexture(gl.GL_TEXTURE1)
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.chroma_tex)
+        if self._black_peak:
+            gl.glActiveTexture(gl.GL_TEXTURE2)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._black_tex)
         gl.glActiveTexture(gl.GL_TEXTURE0)
         self._apply_uniforms()
+        if self._panel:
+            for name in ("left", "right", "top", "bottom"):
+                gl.glUniform2f(self._loc["u_blend_" + name], 0.0, 2.2)
+            if self._panel_vbo is None:
+                import numpy as np
+                corners = np.array([[x, y, 0, 0, .5, .5] for x, y in ((-1, -1), (1, -1), (-1, 1), (1, 1))], np.float32)
+                self._panel_vbo = gl.glGenBuffers(1)
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self._panel_vbo)
+                gl.glBufferData(gl.GL_ARRAY_BUFFER, corners.nbytes, corners, gl.GL_STATIC_DRAW)
         stride = 6 * 4
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.vbo)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self._panel_vbo if self._panel else self.vbo)
         gl.glEnableVertexAttribArray(0)
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, ctypes.c_void_p(0))
         gl.glEnableVertexAttribArray(1)
         gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, ctypes.c_void_p(8))
         gl.glEnableVertexAttribArray(2)
         gl.glVertexAttribPointer(2, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, ctypes.c_void_p(16))
+        if self._panel:
+            gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+            return
         gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.ibo)
         gl.glDrawElements(gl.GL_TRIANGLES, self.index_count, gl.GL_UNSIGNED_SHORT,
                           ctypes.c_void_p(0))

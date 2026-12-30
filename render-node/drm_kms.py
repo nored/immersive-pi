@@ -20,7 +20,7 @@ import os
 import struct
 import time
 
-from shared.display_modes import select_mode
+from shared.display_modes import reduce_blanking, select_mode
 
 # ---- library handles -------------------------------------------------------
 _libdrm = ctypes.CDLL(ctypes.util.find_library("drm") or "libdrm.so.2", use_errno=True)
@@ -224,7 +224,7 @@ class Backend:
         if conn is None:
             raise RuntimeError(f"no connected connector supports {self.requested_mode or 'a display mode'}; check HDMI/EDID")
         self.connector_id = conn.connector_id
-        self.mode = selected
+        self.mode = reduce_blanking(selected)
         self.width = self.mode.hdisplay
         self.height = self.mode.vdisplay
         enc = _libdrm.drmModeGetEncoder(self.fd, conn.encoder_id)
@@ -380,6 +380,17 @@ class Backend:
             self._finish_flip(_drain_flip(self.fd))
         timestamp = self.queue_flip()
         return timestamp if timestamp is not None else self._finish_flip(_drain_flip(self.fd))
+
+    def settle(self):
+        """Wait until a queued flip is on the wall."""
+        if self._pending_bo is not None:
+            self._finish_flip(_drain_flip(self.fd))
+
+    def queue_next(self):
+        """Show the drawn frame one refresh after the previous one, without
+        waiting for it: the next frame is prepared while this one is scanned out."""
+        self.settle()
+        self.queue_flip()
 
     def blank(self):
         """Disable the CRTC so the connector goes to no-signal — the projector

@@ -4,6 +4,7 @@ import base64
 import functools
 import io
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -190,6 +191,8 @@ def test_room_device_actual_status_and_command(browser_name, site):
     async def configure():
         site.ctl.devices.base = 'http://fake-node-red'
         site.ctl.devices._request = request
+        async def nothing(): pass
+        site.ctl.gate._wait_for_nodes = site.ctl.gate._fresh_signals = nothing  # no simulated Pis here
         await site.ctl.devices.refresh()
     asyncio.run_coroutine_threadsafe(configure(), site.loop).result(5)
     with playwright.sync_playwright() as runner:
@@ -217,7 +220,10 @@ def test_http_stop_cancels_waiting_start_with_json_response(site):
         async def ready(notify):
             entered.set()
             await asyncio.Event().wait()
-        site.ctl.devices.ready = ready
+        async def command(target, action): pass
+        site.ctl.devices.ready, site.ctl.devices.command = ready, command
+        async def nothing(): pass
+        site.ctl.gate._wait_for_nodes = site.ctl.gate._fresh_signals = nothing  # no simulated Pis here
     asyncio.run_coroutine_threadsafe(configure(), site.loop).result(5)
     def request(path, body=b'{}'):
         req = urllib.request.Request(site.url + path, data=body,
@@ -259,3 +265,62 @@ def test_idle_stale_and_disconnected_nodes_have_distinct_status(browser_name, si
             assert page.locator('#dot-node-1').get_attribute('title') == 'Disconnected from master'
         finally:
             browser.close()
+
+
+@pytest.mark.parametrize('browser_name', ['chromium', 'firefox'])
+def test_room_check_panel_confirms_and_requests_repair(browser_name, site):
+    received = []
+    gate = {'enabled': True, 'staff': False, 'faults': [], 'state': 'checking', 'message': 'Look around', 'can_confirm': False,
+            'projectors': [{'nr': n, 'name': f'B{n}', 'status': 'look', 'detail': '', 'repairs': 0}
+                           for n in range(1, 13)]}
+    async def action(message):
+        received.append((message['action'], message.get('projector')))
+    site.ctl.gate.action = action
+    def publish(**changes):
+        gate.update(changes)
+        asyncio.run_coroutine_threadsafe(site.ctl._broadcast_web(
+            {'type': 'room_gate', 'gate': gate}), site.loop).result(5)
+    with playwright.sync_playwright() as runner:
+        browser = getattr(runner, browser_name).launch(headless=True)
+        page = browser.new_page()
+        page.on('dialog', lambda dialog: dialog.accept())
+        try:
+            page.goto(site.url)
+            page.wait_for_selector('#conn.up')
+            assert page.locator('#room-gate').is_hidden()
+            publish()
+            page.wait_for_function("document.querySelector('#playback-status').textContent === 'Look around'")
+            assert page.locator('#room-gate').is_hidden()  # a normal start asks nothing
+            publish(staff=True)
+            page.wait_for_selector('#room-gate:not([hidden])')
+            assert page.locator('#gate-projectors button').count() == 12
+            assert page.locator('#gate-confirm').is_disabled()
+            page.locator('[data-projector="4"]').click()
+            publish(can_confirm=True)
+            page.locator('#gate-confirm:not([disabled])').click()
+            page.wait_for_timeout(150)
+            assert received == [('repair', 4), ('confirm', None)]
+            publish(state='passed')
+            page.wait_for_selector('#room-gate', state='hidden')
+        finally:
+            browser.close()
+
+
+def test_remote_play_returns_immediately_and_status_is_readable(site):
+    import json
+    import urllib.request
+    calls = []
+    async def play(media):
+        calls.append(media)
+        await asyncio.sleep(30)
+    site.ctl._play_request = play
+    request = urllib.request.Request(site.url + '/api/play', data=b'{"media":"a.mp4","wait":false}',
+                                     headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        assert response.status == 202
+    with urllib.request.urlopen(site.url + '/api/status', timeout=3) as response:
+        assert json.load(response)['state'] in ('ready', 'off')
+    deadline = time.monotonic() + 5                          # the answer may arrive before the task has started
+    while not calls and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert calls == ['a.mp4']

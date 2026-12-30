@@ -12,6 +12,7 @@ MUTABLE = (
     'opt/immersive/control-node/media',
     'opt/immersive/media',
     'var/lib/immersive',
+    'var/lib/bluetooth',
     'root/.ssh',
     'etc/dropbear',
     'etc/ssh',

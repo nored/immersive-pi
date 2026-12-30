@@ -173,3 +173,60 @@ def test_scan_framebuffer_samples_distinguish_gray_from_red(egl_context,rgb):
     assert all(all(abs(a-b)<=1 for a,b in zip(pixel,rgb)) for pixel in result['rgb'])
     assert abs(result['max_channel_spread']-(max(rgb)-min(rgb)))<=1
     assert result['optical_output_verified'] is False
+
+
+def test_black_map_adds_light_where_projectors_do_not_overlap(egl_context):
+    import base64, zlib
+    import numpy as np
+    from gl_pipeline import GLStage
+    from roommodel import default_node_entry
+    from shared.calibration import validate_field
+    stage = GLStage(64, 32, 64, 32)
+    stage.init_gl()
+    stage.set_entry(default_node_entry('test'))
+    cells = np.zeros((16, 32), np.uint8)
+    cells[:8, 16:] = 128                                     # top right of the projected picture
+    black = {'cols': 32, 'rows': 16, 'peak': .4, 'data': base64.b64encode(zlib.compress(cells.tobytes())).decode()}
+    validate_field('black', black)
+    stage.set_black_map(black)
+
+    def picture(level):
+        stage.set_pattern('color', True, (level,) * 3)
+        stage.render_screen()
+        stage.gl.glFinish()
+        raw = (ctypes.c_ubyte * (64 * 32 * 4))()
+        stage.gl.glReadPixels(0, 0, 64, 32, stage.gl.GL_RGBA, stage.gl.GL_UNSIGNED_BYTE, raw)
+        return np.frombuffer(raw, np.uint8).reshape(32, 64, 4)[::-1, :, 0].astype(int)
+    dark = picture(0)
+    assert abs(dark[4, 48] - .4 * 128 / 255 * 255) <= 2
+    assert dark[4, 8] == dark[28, 48] == dark[28, 8] == 0
+    assert abs(picture(.5)[4, 48] - 255 * (.5 ** 2.2 + (.4 * 128 / 255) ** 2.2) ** (1 / 2.2)) <= 2
+    assert (picture(1) == 255).all()
+    rows = [bytes((a - b) & 255 for a, b in zip(cells.tobytes()[i:i + 32], bytes(32) if i == 0 else cells.tobytes()[i - 32:i])) for i in range(0, 32 * 16, 32)]
+    plain = picture(0)
+    stage.set_black_map({**black, 'filter': 'up', 'data': base64.b64encode(zlib.compress(b''.join(rows))).decode()})
+    assert (picture(0) == plain).all()
+    stage.set_black_map({**black, 'toe': .1})                # a projector that swallows the darkest values
+    assert abs(picture(0)[4, 48] - 51) <= 2 and abs(picture(.05)[4, 48] - 51) <= 2 and picture(.05)[4, 8] == 13
+    assert abs(picture(.5)[4, 48] - 255 * (.1 + (.4 ** 2.2 + (.4 * 128 / 255 - .1) ** 2.2) ** (1 / 2.2))) <= 2
+    tint = np.repeat(cells[..., None], 3, 2)
+    tint[..., 0] = 0                                         # each projector's grey has its own colour
+    stage.set_black_map({**black, 'channels': 3, 'data': base64.b64encode(zlib.compress(tint.tobytes())).decode()})
+    assert picture(0).max() == 0
+    assert abs(int(stage.render_preview()[(4 * 64 + 48) * 4 + 1]) - 51) <= 2 or abs(int(stage.render_preview()[(28 * 64 + 48) * 4 + 1]) - 51) <= 2
+    stage.set_black_map({})
+    assert picture(0).max() == 0
+    entry = default_node_entry('test')
+    for p in entry['mesh']['points']:
+        p['x'] *= .5
+    entry['blend']['left']['width'] = .5
+    stage.set_entry(entry)
+    assert picture(1)[16, 2] == 0                            # normally only inside the warped picture
+    stage.set_pattern('color', True, (1, 1, 1), panel=True)
+    stage.render_screen(); stage.gl.glFinish()
+    raw = (ctypes.c_ubyte * (64 * 32 * 4))()
+    stage.gl.glReadPixels(0, 0, 64, 32, stage.gl.GL_RGBA, stage.gl.GL_UNSIGNED_BYTE, raw)
+    assert min(raw) == 255
+    assert picture(1)[16, 2] == 0
+    with pytest.raises(ValueError):
+        validate_field('black', {'cols': 32})

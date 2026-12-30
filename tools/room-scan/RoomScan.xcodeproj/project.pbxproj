@@ -1,0 +1,19 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1; classes = {}; objectVersion = 77;
+  objects = {
+    000000000000000000000001 = {isa = PBXProject; buildConfigurationList = 000000000000000000000005; mainGroup = 000000000000000000000002; productRefGroup = 000000000000000000000003; targets = (000000000000000000000004); developmentRegion = en; knownRegions = (en, Base); compatibilityVersion = "Xcode 16.0"; };
+    000000000000000000000002 = {isa = PBXGroup; children = (00000000000000000000000A, 000000000000000000000003); sourceTree = "<group>"; };
+    000000000000000000000003 = {isa = PBXGroup; children = (00000000000000000000000B); name = Products; sourceTree = "<group>"; };
+    000000000000000000000004 = {isa = PBXNativeTarget; name = RoomScan; productName = RoomScan; productType = "com.apple.product-type.application"; productReference = 00000000000000000000000B; buildConfigurationList = 000000000000000000000006; buildPhases = (00000000000000000000000C, 0000000000000000000000F1); fileSystemSynchronizedGroups = (00000000000000000000000A); dependencies = (); buildRules = (); };
+    000000000000000000000005 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000007); defaultConfigurationName = Release; };
+    000000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000008); defaultConfigurationName = Release; };
+    000000000000000000000007 = {isa = XCBuildConfiguration; name = Release; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+    000000000000000000000008 = {isa = XCBuildConfiguration; name = Release; buildSettings = {ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = V4FUQ3TN7S; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_CFBundleDisplayName = "Room Scan"; INFOPLIST_KEY_NSCameraUsageDescription = "Records the walls of the projection room."; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIFileSharingEnabled = YES; INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO; PRODUCT_BUNDLE_IDENTIFIER = de.hps.immersive.roomscan; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; };
+    00000000000000000000000A = {isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+    00000000000000000000000B = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RoomScan.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    00000000000000000000000C = {isa = PBXSourcesBuildPhase; files = (); };
+    0000000000000000000000F1 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  };
+  rootObject = 000000000000000000000001;
+}

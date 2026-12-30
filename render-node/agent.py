@@ -82,6 +82,9 @@ class RenderNode:
         self._scan = None            # (axis, bit, inverted) while scanning, else None
         self._scan_key = None        # cache so we only regenerate on change
         self._capture_display = None # phone scan: raw target + DRM receipt
+        self._game = None            # live game drawn here instead of a film
+        self._check_number = None    # room check: projector number on the wall
+        self._hdmi_off_until = None  # HDMI held off to force a new handshake
         self._identify_until = 0.0
         self._identify_prev = ("video", False)
         self._running = True
@@ -104,6 +107,7 @@ class RenderNode:
         self._graphics_info = self.stage.graphics_info()
         if self._entry:
             self.stage.set_entry(self._entry)
+            self.stage.set_black_map(self._entry.get("black"))
         print(f"[{self.node}] display up {w}x{h}")
 
     # ---- command application (runs on render thread) ---------------------
@@ -121,6 +125,8 @@ class RenderNode:
             raise RuntimeError("stop synchronized playback before static display commands")
         if cmd in ("prepare", "stop", "sleep", "identify", "testpattern", "blackout", "scan_show"):
             self._capture_display = None
+            self._clear_check_picture()
+            self._end_game()
         if cmd in ("stage_frame", "commit_frame"):
             self.trace.record("command_apply", cmd=cmd, sequence=msg.get("sequence"))
         if cmd == "set_mesh":
@@ -129,16 +135,32 @@ class RenderNode:
             self._merge_entry("blend", msg["blend"])
         elif cmd == "set_color":
             self._merge_entry("color", msg["color"])
+        elif cmd == "set_black":
+            if self.stage:
+                self.stage.set_black_map(msg["black"])
+            self._merge_entry("black", msg["black"])
         elif cmd == "set_source_region":
             self._merge_entry("source_region", msg["source_region"])
         elif cmd == "testpattern":
             self.stage and self.stage.set_pattern(
                 msg.get("kind", "grid"), msg.get("on", True),
-                tuple(msg.get("color", (1.0, 0.0, 0.0))))
+                tuple(msg.get("color", (1.0, 0.0, 0.0))), msg.get("panel", False))
         elif cmd == "identify":
             self._identify_until = time.monotonic() + msg.get("ms", 2000) / 1000.0
+        elif cmd == "game_start":
+            self._start_game(msg)
+        elif cmd == "game_state":
+            if self._game:
+                self._game.update(msg)
         elif cmd == "capture_pattern":
+            self._end_game()
+            self._clear_check_picture()
             self._set_capture_pattern(msg)
+        elif cmd == "check_picture":
+            self._end_game()
+            self._set_check_picture(msg.get("number"), msg.get("style", "number"))
+        elif cmd == "hdmi_reset":
+            self._start_hdmi_reset(msg)
         elif cmd == "prepare":
             if self.display is None or self.stage is None:
                 raise RuntimeError(self._display_error or "projector display is unavailable")
@@ -256,9 +278,127 @@ class RenderNode:
         self._entry = candidate
         if self.stage and field in ("mesh", "source_region"):
             self.stage.set_entry(self._entry)
+            if self._game and field == "source_region":
+                self._open_game()
         elif self.stage:
             # blend/color are uniform-only; set_entry would also rebuild the mesh
             self.stage._entry = self._entry
+
+    # ---- live games ------------------------------------------------------
+    def _start_game(self, msg):
+        if self._session:
+            raise RuntimeError("stop synchronized playback before a game")
+        if self.stage is None or self._standby:
+            raise RuntimeError(self._display_error or "projector display is unavailable")
+        if not (self._entry or {}).get("mesh"):
+            raise RuntimeError("this projector has no geometry yet")
+        try:
+            self.player.clock_time_ns()
+        except RuntimeError:
+            self.player.slave_to_clock(self.control_host, msg.get("clock_port", self._clock_port))
+        self._clear_check_picture()
+        self._capture_display = self._scan = None
+        self._identify_until = 0
+        self._blackout = False
+        self.stage.set_pattern("video", False)
+        self._game_turn = float(msg.get("turn", 0))
+        self._open_game(msg.get("game"))
+        self._out_q.put_nowait({"type": "game_ready", "node": self.node})
+
+    def _open_game(self, name=None):
+        """Without a name: the running game again, with the changed geometry."""
+        state, scene = (self._game.state, type(self._game)) if self._game else (None, None)
+        if name == "game:kart":
+            from heide_scene import HeideScene as scene, start_painter
+            start_painter()
+        elif name == "game:screen":
+            from screen_scene import ScreenScene as scene
+            scene.host = self.control_host
+        elif name or scene is None:
+            from space_scene import SpaceScene as scene
+        self._end_game()
+        region = self._entry["source_region"]
+        # The game may face another wall than the films; the way onto the wall stays the same.
+        turned = {**region, "x": region["x"] - getattr(self, "_game_turn", 0) / 360}
+        self._game = scene(self.stage, turned)
+        if state:
+            self._game.update(state)
+        self.stage.set_video_region({k: region[k] for k in ("x", "y", "w", "h")})
+
+    def _end_game(self):
+        game, self._game = getattr(self, "_game", None), None
+        if game is None:
+            return
+        self.display.settle()        # films expect no flip in flight
+        game.close()
+        self.stage.set_video_region(None)
+        self.stage.upload_raw(bytes(self.stage.width * self.stage.height * 4), self.stage.width, self.stage.height)
+
+    def _draw_game(self):
+        if self._game.stale:
+            print(f"[{self.node}] game master went silent")
+            self._end_game()
+            return
+        started = time.monotonic_ns()
+        # One frame is still waiting for its refresh; this one follows it.
+        self._game.draw(self.player.clock_time_ns() + 30_000_000)
+        self._record_timing("game", time.monotonic_ns() - started)
+        self.display.queue_next()
+        self._frame_count += 1
+
+    # ---- room check ------------------------------------------------------
+    def _set_check_picture(self, number, style="number"):
+        if number is None:
+            self._clear_check_picture()
+            return
+        if type(number) is not int or not 0 < number < 100:
+            raise ValueError("invalid room check number")
+        if self._session:
+            raise RuntimeError("stop synchronized playback before the room check")
+        if self.stage is None or self._standby:
+            return  # The heartbeat keeps reporting no picture; the master retries.
+        from checkpicture import make_check_picture, make_scan_black, make_scan_grey, make_scan_light
+        make = {"number": make_check_picture, "scan-light": make_scan_light,
+                "scan-black": make_scan_black, "scan-grey": make_scan_grey}[style]
+        self.stage.upload_raw(make(number, self.stage.width, self.stage.height),
+                              self.stage.width, self.stage.height)
+        self._scan = self._scan_key = self._capture_display = None
+        self._blackout = False
+        self._check_number = number
+
+    def _clear_check_picture(self):
+        if self._check_number is None:
+            return
+        self._check_number = None
+        # The number replaced the shared video texture; do not warp it later.
+        if self._last_presented_frame is not None:
+            self.stage.upload_frame(self._last_presented_frame)
+        else:
+            self.stage.upload_raw(bytes(self.stage.width * self.stage.height * 4),
+                                  self.stage.width, self.stage.height)
+
+    def _start_hdmi_reset(self, msg):
+        """Drop the HDMI link; the next frame runs a full modeset again."""
+        try:
+            off_s = float(msg.get("off_s", 5))
+            if not 0 < off_s <= 30:
+                raise ValueError("HDMI off time must be within 30 seconds")
+            if self._session:
+                raise RuntimeError("stop synchronized playback before an HDMI reset")
+            if self.display is None or self.stage is None:
+                raise RuntimeError(self._display_error or "projector display is unavailable")
+            if self._standby:
+                raise RuntimeError("node is in standby")
+            self.display.blank()
+            self._hdmi_off_until = time.monotonic() + off_s
+        except Exception as exc:
+            self._report_hdmi_reset(str(exc))
+
+    def _report_hdmi_reset(self, error=None):
+        try:
+            self._out_q.put_nowait({"type": "hdmi_reset_done", "node": self.node, "error": error})
+        except queue.Full:
+            pass
 
     # ---- render loop (main thread) --------------------------------------
     def _set_capture_pattern(self, msg):
@@ -360,7 +500,38 @@ class RenderNode:
                 time.sleep(0.05)
                 continue
 
+            if self._hdmi_off_until is not None:
+                now = time.monotonic()
+                if now >= next_hb:
+                    next_hb = now + hb_interval
+                    self._emit_heartbeat()
+                if now < self._hdmi_off_until:
+                    time.sleep(0.05)
+                    continue
+                self._hdmi_off_until = None
+                self.display.make_current()
+                try:
+                    if self._check_number is not None:
+                        self.stage.render_raw()
+                    else:
+                        self.stage.render_screen()
+                    self.display.swap_and_flip()   # full modeset after blank()
+                except Exception as exc:
+                    self._report_hdmi_reset(str(exc))
+                    raise
+                self._report_hdmi_reset()
+                continue
+
             self.display.make_current()
+
+            if self._check_number is not None:
+                self.stage.render_raw()
+                self.display.swap_and_flip()
+                now = time.monotonic()
+                if now >= next_hb:
+                    next_hb = now + hb_interval
+                    self._emit_heartbeat()
+                continue
 
             if self._capture_display is not None:
                 self.stage.render_raw()
@@ -380,6 +551,19 @@ class RenderNode:
                 # structured-light scan: project the raw bitplane, nothing else
                 self._render_scan()
                 self.display.swap_and_flip()
+                now = time.monotonic()
+                if now >= next_hb:
+                    next_hb = now + hb_interval
+                    self._emit_heartbeat()
+                continue
+
+            if self._game is not None:
+                try:
+                    self._draw_game()
+                except Exception as exc:
+                    print(f"[{self.node}] game drawing failed: {exc}")
+                    self._end_game()
+                    self._out_q.put_nowait({"type": "game_error", "node": self.node, "error": str(exc)})
                 now = time.monotonic()
                 if now >= next_hb:
                     next_hb = now + hb_interval
@@ -616,6 +800,8 @@ class RenderNode:
             "timings": self._timings,
             "video_fps_num": (self.player.spec or {}).get("fps_num"),
             "video_fps_den": (self.player.spec or {}).get("fps_den"),
+            "check_picture": getattr(self, "_check_number", None),
+            "game": getattr(self, "_game", None) is not None,
             "decoder_restarts": self.player.decoder_restarts,
             "decoder_restart_ms": self.player.decoder_restart_ms,
             "capture_display": {k:v for k,v in self._capture_display.items() if k!="ack_pending"} if getattr(self,"_capture_display",None) else None,
@@ -635,7 +821,7 @@ class RenderNode:
                 async with websockets.connect(self.ws_url, compression=None, max_size=4 * 1024 * 1024) as ws:
                     await ws.send(json.dumps({"role": "node", "hello": self.node,
                                               "protocol": PROTOCOL_VERSION,
-                                              "capabilities": ["per_node_video_v1", "phone_scan_v1"],
+                                              "capabilities": ["per_node_video_v1", "phone_scan_v1", "room_gate_v1", "live_game_v1"],
                                               "mac": _node_mac(), "serial": _node_serial()}))
                     self._ws_connected = True
                     print(f"[{self.node}] connected to {self.ws_url}")

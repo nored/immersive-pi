@@ -97,6 +97,24 @@ on the wall. **Save + commit** persists accepted edits; applying or downloading
 a source draft does not automatically save it. The generator's `--overlap`
 uses a fraction of each projector's output width, rather than panorama width.
 
+### Saved room and restore
+
+`room/room-model.json` is the approved calibration of all 12 projectors: picture
+geometry, overlaps, colours and the grey correction. Network details are left out.
+To put it back onto the control Pi (its service restarts, a running show ends):
+
+    python3 tools/room-backup/room_backup.py calibration room/room-model.json <control-pi>
+
+The full backup holds every file the Pis have beyond the SD card image, with
+passwords and keys, and stays out of git under `diagnostics/`. Films are not in it.
+
+    python3 tools/room-backup/room_backup.py save addresses.json diagnostics/room-backup-<date>
+    python3 tools/room-backup/room_backup.py restore diagnostics/room-backup-<date> <name> <address>
+
+After a dead SD card, write the `-fixed` image from `releases/` to a new card, start
+the Pi and run `restore` with its name and new address. The Pi then restarts.
+The tool needs `sshpass` and asks for the root password.
+
 ## Notes
 
 ### Panoramic diagnostic video
@@ -158,8 +176,30 @@ Curtains move only through their explicit controls. Switching projector modes
 stops the current show first. No toggle commands are used, so retries cannot
 accidentally invert the requested power state.
 
-The Node-RED API currently reports power, not HDMI input lock or optical output.
-Readiness therefore does not prove that the projector is displaying the video.
+Node-RED reports projector power, not the picture. Every start after a power-on
+therefore runs an **automatic room check** that never waits for a person:
+
+1. Both curtains get the close command.
+2. Every Pi whose projector is off renews its HDMI output, so all projectors start
+   up on a fresh signal. Then the projectors switch on.
+3. Every projector is asked for its picture (ESC/VP.net `ASPECT?`, port 3629; the
+   aspect must stay on automatic). `30 30` means no signal. Without a signal or an answer the node renews
+   its HDMI link; if that fails, only that projector is restarted, twice at most.
+4. The show starts. A projector that is still broken is listed under `faults` in
+   `GET /api/status` and on the staff portal.
+
+All 12 projectors follow the same steps. No curtain position is available, so the
+**Staff check** button on the portal shows every projector's number on its wall
+and asks for one confirmation. Tapping a projector there repairs it.
+
+For a remote, send `POST /api/play` with `{"wait": false}`. It returns at once;
+`GET /api/status` reports `off`, `starting`, `ready`, `playing` or `error`. Without
+`wait` the request stays open until the show starts, which takes several minutes
+when a projector has to be repaired. Both need the `X-Auth-Token` header if
+`api_token` is set.
+
+During a show all projectors are asked every 30 seconds; a lost picture is
+reported without stopping the show. Projector N belongs to the node whose name ends in N; override this with `room_devices.nodes`.
 
 Live video previews are intentionally absent: render nodes do no preview GPU
 readback, JPEG encoding, or image streaming. The browser shows projector state,

@@ -36,6 +36,9 @@ import powerctl
 from room_devices import RoomDevices
 from start_operation import managed_start
 from phone_scan import PhoneScan
+from room_gate import RoomGate
+from live_game import GAMES, LiveGame
+from bluetooth_pads import BluetoothPads
 import nodeadmin
 
 try:
@@ -108,6 +111,10 @@ def now_ns() -> int:
 from shared.timing_trace import TimingTrace
 
 
+LATE_FRAMES, LATE_WINDOW_S = 30, 10          # about one frame in ten
+RESUME_LIMIT, RESUME_WINDOW_S, RESUME_DELAY_S = 5, 600, 2
+
+
 class Controller:
     def __init__(self, room: RoomModel, ws_port: int, clock_port: int,
                  http_port: int, media_dir: Optional[Path] = None):
@@ -157,8 +164,15 @@ class Controller:
         self._ready_event = asyncio.Event()
         self._coordinator = None
         self._frame_receipts = {}
+        self._web_pads = {}
+        self._resume_task = None
+        self._resumes = []
+        self._late = {}
         self.events = EventLog(os.environ.get("IMMERSIVE_STATE_DIR"))
         self.phone_scan = PhoneScan(self)
+        self.gate = RoomGate(self)
+        self.game = LiveGame(self, now_ns)
+        self.bluetooth = BluetoothPads(self._pads_changed)
 
     def admin_health(self) -> dict:
         import socket, time
@@ -174,6 +188,7 @@ class Controller:
             "media": self.show.get("media"), "power_state": self.power_state,
             "room_devices": self.devices.snapshot,
             "phone_scan_active": self.phone_scan.active,
+            "room_gate": self.gate.snapshot(),
         }
 
     # ---- client lifecycle ------------------------------------------------
@@ -209,6 +224,8 @@ class Controller:
         # On connect, push this node its own room-model entry so it warps
         # correctly immediately, before any show starts.
         await self._push_entry(node)
+        if self.game.active:
+            await self.game.join_node(node)     # a rebooted Pi drops back into the game
         # If a show is already playing, arm the late joiner onto the same base
         # time and loop epoch — this is also the node-swap path: a replaced Pi
         # boots, connects, and falls straight into the running ring.
@@ -229,7 +246,9 @@ class Controller:
                 self.nodes.pop(node, None)
                 self.node_info.pop(node, None)
                 self.heartbeats.pop(node, None)
+                self.game.node_gone(node)
                 self.events.record("disconnected", node)
+                await self.gate.invalidate(f"{node} disconnected; the room must be checked again")
                 if self._session and node in self._members:
                     await self._fail_session(f"{node} disconnected")
                 await self._broadcast_web({"type": "nodes", "nodes_up": list(self.nodes)})
@@ -301,6 +320,8 @@ class Controller:
                               "playlist": self.playlist(),
                               "power_state": self.power_state,
                               "room_devices": self.devices.snapshot,
+                              "room_gate": self.gate.snapshot(),
+                              "gamepads": self.bluetooth.status(),
                               "pending": self.pending(),
                               "discovered": self.discovered})
         try:
@@ -321,6 +342,8 @@ class Controller:
         finally:
             await self.phone_scan.cancel("phone scan connection closed", owner=ws)
             self.webs.discard(ws)
+            for player in self._web_pads.pop(ws, set()):
+                self.game.leave(player)
             self._web_out.pop(ws, None)
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
@@ -328,8 +351,17 @@ class Controller:
     # ---- inbound from nodes ---------------------------------------------
     async def _on_node_msg(self, node: str, raw):
         msg = json.loads(raw)
+        if msg.get("type") == "game_ready":
+            self.game.node_ready(node)
+            return
+        if msg.get("type") == "game_error":
+            self.events.record("game_error", node, error=msg.get("error"))
+            return
         if msg.get("type") in ("capture_displayed", "capture_error"):
             self.phone_scan.receipt(node, msg)
+            return
+        if msg.get("type") == "hdmi_reset_done":
+            self.gate.receipt(node, msg)
             return
         if msg.get("type") in ("ready", "frame_status", "frame_staged", "frame_presented", "node_error"):
             if msg.get("session") != self._session or node not in self._members:
@@ -358,7 +390,7 @@ class Controller:
                 # for the periodic status packet adds up to 20ms to every frame.
                 master.presented[node] = sequence
                 master.last_seen[node] = time.monotonic()
-                if abs(msg["presentation_error_ns"]) > period:
+                if abs(msg["presentation_error_ns"]) > period and self._too_many_late(sequence, node, msg["presentation_error_ns"]):
                     await self._fail_session(f"{node} missed frame {sequence}'s deadline by "
                                              f"{msg['presentation_error_ns'] / 1e6:.1f} ms")
                     return
@@ -368,7 +400,7 @@ class Controller:
                     skew = max(receipt.values()) - min(receipt.values())
                     self.show["presentation_skew_ns"] = skew
                     self.show["max_presentation_skew_ns"] = max(self.show.get("max_presentation_skew_ns", 0), skew)
-                    if skew > period:
+                    if skew > period and self._too_many_late(sequence, "all", skew):
                         await self._fail_session(f"frame {sequence} presentation skew exceeded one video frame")
                 for old in list(self._frame_receipts):
                     if old < sequence - 120:
@@ -426,11 +458,21 @@ class Controller:
         if isinstance(cmd, str) and cmd.startswith("capture_"):
             await self.phone_scan.process(origin, msg)
             return
+        if cmd == "pair_gamepads":
+            await self._broadcast_web({"type": "gamepads", **self.bluetooth.open()})
+            return
+        if cmd == "pad":
+            name = msg.get("pad")
+            if self.game.active and isinstance(name, str) and 0 < len(name) <= 40:
+                player = "web-" + name
+                self._web_pads.setdefault(origin, set()).add(player)
+                self.game.pad(player, msg)
+            return
         if cmd == "scan" and msg.get("on", True):
             raise ValueError("Legacy autocalib scanning is retired and must not be used")
         if cmd not in ("list_media", "autocalibrate"):
             await self.phone_scan.cancel(f"room command {cmd} interrupted phone scanning")
-        if cmd in ("set_mesh", "set_blend", "set_color", "set_source_region"):
+        if cmd in ("set_mesh", "set_blend", "set_color", "set_source_region", "set_black"):
             await self._edit(cmd, msg)
         elif cmd == "mesh_delta":
             await self._mesh_delta(msg)
@@ -440,9 +482,24 @@ class Controller:
                                                 "mesh": entry["mesh"]})
             await self._broadcast_web({"type": "entry", "entry": entry})
         elif cmd == "testpattern":
+            self._cancel_resume()
             if msg.get("on", True) and self.show["playing"]:
                 await self.cmd_stop()
             await self._send_node(msg["node"], msg)
+        elif cmd == "scan_light":
+            if self.show["playing"] or self.gate.state in ("starting", "checking"):
+                raise ValueError("Stop the show before switching on the scan light")
+            # Neighbouring projectors, 12 and 1 included, are never both odd or both even.
+            styles = {"pattern": ("scan-light", "scan-light"), "black": ("scan-black", "scan-black"),
+                      "odd": ("scan-black", "scan-grey"), "even": ("scan-grey", "scan-black")}
+            show = msg.get("show", "pattern")
+            if show not in styles:
+                raise ValueError("unknown scan light")
+            self._cancel_resume()
+            for number in range(1, 13):
+                await self._send_node(self.gate.node_for(number), {
+                    "cmd": "check_picture", "style": styles[show][number % 2],
+                    "number": number if msg.get("on", True) else None})
         elif cmd == "identify":
             if self.show["playing"]:
                 await self.cmd_stop()
@@ -495,14 +552,42 @@ class Controller:
             asyncio.create_task(self.cmd_autocalibrate(msg))
         elif cmd == "room_device":
             try:
-                if msg.get("target", "").startswith(("beamer/", "panorama", "praesi")):
-                    await self.cmd_stop()
-                async with self._room_operation:
-                    await self.devices.command(msg.get("target", ""), msg.get("action", ""))
-                    await self.devices.refresh()
-                    await self._broadcast_web({"type": "room_devices", "devices": self.devices.snapshot})
+                target, action = msg.get("target", ""), msg.get("action", "")
+                if target.startswith("curtain/"):
+                    # Must not wait for the room operation: a running room
+                    # check holds it while it waits for this same operator.
+                    if action == "auf" and self.gate.state in ("starting", "checking"):
+                        raise RuntimeError("Curtains stay closed during the room check; press Stop first")
+                    await self.devices.command(target, action)
+                    peer = getattr(origin, "remote_address", None)
+                    self.events.record("curtain", target=target, action=action, by=str(peer[0]) if peer else "unknown")
+                    if action == "auf":
+                        await self.gate.invalidate("Curtain opened; the room must be checked again")
+                else:
+                    if target.startswith(("beamer/", "panorama", "praesi")):
+                        await self.cmd_stop()
+                    if (target, action) == ("panorama", "on"):
+                        # "On" always means a confirmed picture on every projector.
+                        await self.gate.invalidate("Projectors switched on; checking every picture")
+                        self._start_task = asyncio.create_task(self._wake_request())
+                        return
+                    async with self._room_operation:
+                        await self.devices.command(target, action)
+                        if target != "praesi" or action == "on":
+                            await self.gate.invalidate("Projector switched; the room must be checked again")
+                        await self.devices.refresh()
+                        await self._broadcast_web({"type": "room_devices", "devices": self.devices.snapshot})
             except Exception as exc:
                 await self._broadcast_web({"type": "error", "message": str(exc)})
+        elif cmd == "room_gate":
+            if msg.get("action") == "start":
+                if self.show["playing"]:
+                    raise ValueError("Stop the show before the staff check")
+                if self._start_task:
+                    self._start_task.cancel()
+                self._start_task = asyncio.create_task(self._check_request())
+            else:
+                await self.gate.action(msg)
         elif cmd == "hibernate":
             try:
                 await self.cmd_hibernate()
@@ -512,6 +597,12 @@ class Controller:
             if self._start_task:
                 self._start_task.cancel()
             self._start_task = asyncio.create_task(self._wake_request())
+        elif cmd == "restore_calibration":
+            if self.show.get("playing"):
+                raise ValueError("Stop the show first")
+            for node in self.room.restore_approved():
+                await self._push_entry(node)
+            await self._broadcast_room()
         elif cmd == "save":
             self.room.save(msg.get("message", "calibration save"))
             await self._broadcast_web({"type": "saved",
@@ -519,7 +610,8 @@ class Controller:
 
     async def _edit(self, cmd: str, msg: dict):
         field = {"set_mesh": "mesh", "set_blend": "blend",
-                 "set_color": "color", "set_source_region": "source_region"}[cmd]
+                 "set_color": "color", "set_source_region": "source_region",
+                 "set_black": "black"}[cmd]
         node = msg["node"]
         value = msg[field]
         validate_field(field, value)
@@ -555,8 +647,46 @@ class Controller:
                     raise
         self._coordinator = None
 
+    def _too_many_late(self, sequence, node, late_ns):
+        """One late frame is a hiccup nobody has to act on. Frames that keep
+        coming late mean the walls have drifted apart and need a fresh start."""
+        now = time.monotonic()
+        self._late = {s: t for s, t in self._late.items() if now - t < LATE_WINDOW_S}
+        if not self._late:
+            self.events.record("late_frame", node=node, sequence=sequence, late_ms=round(late_ns / 1e6, 1))
+        self._late[sequence] = now
+        return len(self._late) > LATE_FRAMES
+
+    def _cancel_resume(self):
+        task, self._resume_task = self._resume_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _resume(self, media):
+        """Nobody in the room can restart a broken show, so it restarts itself."""
+        now = time.monotonic()
+        self._resumes = [t for t in self._resumes if now - t < RESUME_WINDOW_S]
+        while len(self._resumes) < RESUME_LIMIT:
+            await asyncio.sleep(RESUME_DELAY_S)
+            waited = time.monotonic()
+            while not set(self.room.nodes()) <= set(self.nodes):
+                if time.monotonic() - waited > RESUME_WINDOW_S:
+                    return
+                await asyncio.sleep(1)
+            self._resumes.append(time.monotonic())
+            self.events.record("show_restart", media=media, attempt=len(self._resumes))
+            try:
+                async with self._room_operation:
+                    await self._begin(media)
+                return
+            except Exception as exc:
+                await self._fail_session(str(exc))
+        self.events.record("show_restart_given_up", media=media)
+
     async def _fail_session(self, error):
+        interrupted = self.show.get("media") if self.show.get("playing") else None
         self.events.record("session_failed", error=error, session=self._session)
+        await self.game.stop()
         await self._cancel_frame_task()
         self.show.update(playing=False, state="error", error=error)
         self._session = None
@@ -566,6 +696,9 @@ class Controller:
         await self._broadcast_web({"type": "show", "show": self.show})
         await self._broadcast_web({"type": "error", "message": error})
         print(f"[ctl] frame session failed: {error}")
+        if interrupted:
+            self._cancel_resume()
+            self._resume_task = asyncio.create_task(self._resume(interrupted))
 
     async def _play_request(self, media):
         try:
@@ -578,6 +711,7 @@ class Controller:
     async def cmd_prepare(self, show: Optional[str], media: Optional[str]):
         if getattr(self, "phone_scan", None):
             await self.phone_scan.cancel("video preparation interrupted phone scanning")
+        await self.game.stop()
         await self._cancel_frame_task()
         await self._broadcast_nodes({"cmd": "stop"})
         self._session = None
@@ -609,6 +743,7 @@ class Controller:
         self._ready_nodes = {}
         self._frame_status = {}
         self._frame_receipts = {}
+        self._late = {}
         self._ready_event.clear()
         self.show.update(show=show or self.room.model.get("show", "show"), media=media,
                          protocol=PROTOCOL_VERSION, session=self._session, sha256=sha,
@@ -625,6 +760,8 @@ class Controller:
     async def cmd_play(self):
         if getattr(self, "phone_scan", None):
             await self.phone_scan.cancel("video playback interrupted phone scanning")
+        if getattr(self, "gate", None) and not self.gate.passed:
+            raise RuntimeError("The room check has not passed; press Start / Play")
         if not self._session:
             await self.cmd_prepare(None, self.show.get("media"))
         session = self._session
@@ -713,6 +850,25 @@ class Controller:
         except Exception as exc:
             await self._fail_session(str(exc))
 
+    def _pads_changed(self, status):
+        """Called from the Bluetooth thread."""
+        loop = getattr(self, "_loop", None)
+        if loop and loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._broadcast_web({"type": "gamepads", **status}), loop)
+
+    async def _begin(self, media):
+        if media not in GAMES:
+            await self.cmd_prepare(self.show.get("show"), media)
+            await self.cmd_play()
+            return
+        await self.game.stop()
+        self._members = self.room.nodes()
+        self.show.update(state="preparing", playing=False, error=None, media=media, session=None, sha256=None)
+        await self._broadcast_web({"type": "show", "show": self.show})
+        await self.game.start(media)
+        self.show.update(state="playing", playing=True)
+        await self._broadcast_web({"type": "show", "show": self.show})
+
     @managed_start
     async def cmd_play_media(self, media: str) -> dict:
         await self.cmd_stop()
@@ -720,10 +876,10 @@ class Controller:
             if self.devices.base:
                 self.show.update(state="waiting_projectors", playing=False)
                 await self._broadcast_web({"type": "show", "show": self.show})
-                await self.devices.ready(self._broadcast_web)
+                # Signal first: projectors should start up on a steady picture.
                 await self._wake_nodes()
-            await self.cmd_prepare(self.show.get("show"), media)
-            await self.cmd_play()
+                await self.gate.run()
+            await self._begin(media)
         return {"playing": True, "media": self.show["media"], "nodes": self._members}
 
     async def cmd_autocalibrate(self, opts: dict):
@@ -753,7 +909,7 @@ class Controller:
                     owners.setdefault(asset['file'], name)
             vids = [name for name in vids if name not in owners]
         current = self.show.get("media")
-        return {"media_dir": str(self.media_dir), "videos": vids,
+        return {"media_dir": str(self.media_dir), "videos": vids, "games": sorted(GAMES),
                 "current": owners.get(current, current), "playing": self.show.get("playing")}
 
     async def cmd_stop(self):
@@ -761,6 +917,8 @@ class Controller:
             await self.phone_scan.cancel("playback stop interrupted phone scanning")
         if self._start_task and self._start_task is not asyncio.current_task():
             self._start_task.cancel()
+        self._cancel_resume()
+        await self.game.stop()
         await self._cancel_frame_task()
         self._session = None
         self._ready_event.set()
@@ -780,6 +938,7 @@ class Controller:
         await self.cmd_stop()
         async with self._room_operation:
             if self.devices.base:
+                await self.gate.invalidate("Room switched off")
                 await self.devices.command("panorama", "off")
                 await self.devices.command("praesi", "off")
             return await self._hibernate_nodes()
@@ -826,12 +985,47 @@ class Controller:
         except Exception as exc:
             await self._broadcast_web({"type": "error", "message": str(exc)})
 
+    async def _check_request(self):
+        try:
+            await self.cmd_room_check()
+        except Exception as exc:
+            await self._broadcast_web({"type": "error", "message": str(exc)})
+
+    @managed_start
+    async def cmd_room_check(self):
+        """Staff check: numbers on the walls, one confirmation, no playback."""
+        if not self.devices.base:
+            raise RuntimeError("Room device API is not configured")
+        await self.cmd_stop()
+        async with self._room_operation:
+            await self._wake_nodes()
+            await self.gate.run(staff=True)
+
+    def room_status(self) -> dict:
+        """One simple state for a remote: off, starting, playing, ready, error."""
+        gate = self.gate.snapshot()
+        show = self.show.get("state")
+        if self.power_state == "hibernating":
+            state = "off"
+        elif self.show.get("playing"):
+            state = "playing"
+        elif gate["state"] in ("starting", "checking") or show in ("waiting_projectors", "preparing"):
+            state = "starting"
+        elif show == "error":
+            state = "error"
+        else:
+            on = [p for p in self.devices.snapshot["beamer"] if p.get("nr") in range(1, 13) and p.get("ist") == "an"]
+            state = "ready" if on or not self.devices.base else "off"
+        return {"state": state, "media": self.show.get("media"),
+                "error": self.show.get("error") if state == "error" else None,
+                "faults": gate["faults"], "staff_message": gate["message"]}
+
     @managed_start
     async def cmd_wake(self):
         async with self._room_operation:
-            if self.devices.base:
-                await self.devices.ready(self._broadcast_web)
-            return await self._wake_nodes()
+            result = await self._wake_nodes()
+            await self.gate.run()
+            return result
 
     async def _wake_nodes(self):
         """Wake the room: restore switched power so the nodes cold-boot, wait for
@@ -878,12 +1072,17 @@ class Controller:
             "nodes_up": list(self.nodes.keys()),
             "was_playing": self._was_playing,
             "room_devices": self.devices.snapshot,
+            "room_gate": self.gate.snapshot(),
         }
 
     async def _device_status_loop(self):
+        next_check = 0
         while True:
             await self.devices.refresh()
             await self._broadcast_web({"type": "room_devices", "devices": self.devices.snapshot})
+            if time.monotonic() >= next_check:
+                next_check = time.monotonic() + 30
+                await self.gate.supervise()
             await asyncio.sleep(3)
 
     # ---- plumbing --------------------------------------------------------
@@ -895,6 +1094,7 @@ class Controller:
                            ("set_mesh", "mesh"), ("set_blend", "blend"),
                            ("set_color", "color")):
             await self._send_node(node, {"cmd": cmd, "node": node, field: entry[field]})
+        await self._send_node(node, {"cmd": "set_black", "node": node, "black": entry.get("black", {})})
 
     async def _send(self, ws, obj: dict):
         await ws.send(json.dumps(obj))
@@ -965,9 +1165,7 @@ class Controller:
         while not want.issubset(self.nodes.keys()):
             await asyncio.sleep(0.5)
         await asyncio.sleep(0.5)
-        await self.cmd_prepare(None, None)
-        await asyncio.sleep(0.5)
-        await self.cmd_play()
+        await self._play_request(None)
 
     async def cli(self):
         """Type commands on stdin: prepare / play / stop / blackout / nodes / quit."""
@@ -978,7 +1176,7 @@ class Controller:
                 break
             cmd = line.strip().lower()
             if cmd in ("play", "p"):
-                await self.cmd_play()
+                await self._play_request(None)
             elif cmd in ("prepare", "load"):
                 await self.cmd_prepare(None, None)
             elif cmd in ("stop", "s"):
@@ -998,6 +1196,7 @@ class Controller:
 
     async def run(self, autoplay: bool):
         self._loop = asyncio.get_event_loop()
+        self.bluetooth.start()
         _start_http(self)
         # Keep transport CPU work off the frame barrier's timing budget.
         async with websockets.serve(self.handler, ["0.0.0.0", "::"], self.ws_port,
@@ -1049,6 +1248,8 @@ class _ApiHandler(SimpleHTTPRequestHandler):
         try:
             # Projector warm-up precedes the decoder's 120-second prepare gate.
             timeout = float(self.controller.devices.config.get("ready_timeout_s", 180)) + 150
+            if self.controller.gate.enabled:
+                timeout += self.controller.gate.time_budget_s
             return fut.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             fut.cancel()
@@ -1060,13 +1261,16 @@ class _ApiHandler(SimpleHTTPRequestHandler):
         q = parse_qs(urlparse(self.path).query)
         if key in q:
             return q[key][0]
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if n:
+        # The body can be read once, but several parameters may be requested.
+        if not hasattr(self, "_body_params"):
+            n = int(self.headers.get("Content-Length", 0) or 0)
             try:
-                return json.loads(self.rfile.read(n)).get(key)
+                self._body_params = json.loads(self.rfile.read(n)) if n else {}
             except Exception:
-                return None
-        return None
+                self._body_params = {}
+            if not isinstance(self._body_params, dict):
+                self._body_params = {}
+        return self._body_params.get(key)
 
     def do_POST(self):
         try:
@@ -1118,7 +1322,14 @@ class _ApiHandler(SimpleHTTPRequestHandler):
             self._json(200, self._call(c.cmd_wake()))
         elif path == "/api/play":
             media = self._param("media")           # which video to play
-            self._json(200, self._call(c.cmd_play_media(media)))
+            if self._param("wait") in ("0", "false", False, 0):
+                # A remote must not hold a request open while projectors warm up.
+                asyncio.run_coroutine_threadsafe(c._play_request(media), c._loop)
+                self._json(202, {"accepted": True, "status": "/api/status"})
+            else:
+                self._json(200, self._call(c.cmd_play_media(media)))
+        elif path == "/api/gamepads/pair":
+            self._json(200, c.bluetooth.open())
         elif path == "/api/stop":
             self._call(c.cmd_stop()); self._json(200, {"playing": False})
         else:
@@ -1229,10 +1440,14 @@ class _ApiHandler(SimpleHTTPRequestHandler):
             return
         if path.startswith("/media/"):
             self._serve_media(path[len("/media/"):]); return
-        if path in ("/api/power", "/api/playlist", "/api/videos", "/api/show"):
+        if path in ("/api/power", "/api/playlist", "/api/videos", "/api/show", "/api/status", "/api/gamepads"):
             if not self._authed():
                 self._json(401, {"error": "unauthorized"}); return
-            if path == "/api/power":
+            if path == "/api/status":
+                self._json(200, self.controller.room_status())
+            elif path == "/api/gamepads":
+                self._json(200, c.bluetooth.status())
+            elif path == "/api/power":
                 self._json(200, self.controller.power_status())
             elif path in ("/api/playlist", "/api/videos"):
                 pl = self.controller.playlist()

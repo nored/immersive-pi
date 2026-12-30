@@ -190,7 +190,7 @@ def test_renderer_acknowledges_only_after_the_native_scanout_flip():
     import queue
     node=RenderNode.__new__(RenderNode)
     node.node='test-node';node._running=True;node._presenter=None;node._standby=False
-    node._capture_display=None;node._last_presented_frame=None
+    node._capture_display=None;node._last_presented_frame=None;node._check_number=node._hdmi_off_until=None
     node._cmd_q=queue.Queue();node._out_q=queue.Queue();node.trace=SimpleNamespace(path=None)
     node._frame_count=0;node.hb_hz=1;node._emit_heartbeat=lambda:None
     uploaded=[]

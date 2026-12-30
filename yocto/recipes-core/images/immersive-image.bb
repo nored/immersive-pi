@@ -55,6 +55,10 @@ IMAGE_INSTALL = " \
     avahi-daemon \
     avahi-utils \
     libnss-mdns \
+    \
+    bluez5 \
+    bluez-firmware-rpidistro-bcm4345c0-hcd \
+    bluez-firmware-rpidistro-bcm4345c5-hcd \
     chrony \
     \
     immersive \

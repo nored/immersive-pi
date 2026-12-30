@@ -51,6 +51,8 @@ function onMessage(m) {
   if (m.type === "snapshot") {
     document.getElementById("source-form").dataset.node = "";
     renderDevices(m.room_devices);
+    renderGate(m.room_gate);
+    renderGamepads(m.gamepads);
     state.room = m.room || { nodes: [] };
     state.show = m.show || {};
     state.heartbeats = m.heartbeats || {};
@@ -66,6 +68,10 @@ function onMessage(m) {
     state.power = m.power_state || "awake"; reflectPower();
     if (state.sel) renderEditor();
     reflectShow();
+  } else if (m.type === "gamepads") {
+    renderGamepads(m);
+  } else if (m.type === "room_gate") {
+    renderGate(m.gate);
   } else if (m.type === "room_devices") {
     renderDevices(m.devices);
   } else if (m.type === "nodes") {
@@ -484,6 +490,9 @@ function wireToolbar() {
       else send({ cmd: a });   // stop, wake, hibernate
     };
   });
+  document.getElementById("restore-calibration").onclick = () => {
+    if (confirm("Replace the calibration of all projectors with the approved default?")) send({ cmd: "restore_calibration" });
+  };
   document.getElementById("save").onclick = () =>
     send({ cmd: "save", message: `calibration: ${state.sel || "room"} @ step ${state.step}` });
 
@@ -603,7 +612,7 @@ function populateMedia(pl) {
   if (!sel) return;
   const keep = sel.value;
   sel.innerHTML = "";
-  const vids = pl.videos || [];
+  const vids = [...(pl.games || []), ...(pl.videos || [])];
   if (!vids.length) {
     const o = document.createElement("option");
     o.value = ""; o.textContent = "(no videos)"; sel.appendChild(o);
@@ -611,9 +620,9 @@ function populateMedia(pl) {
   }
   for (const v of vids) {
     const o = document.createElement("option");
-    o.value = v; o.textContent = v; sel.appendChild(o);
+    o.value = v; o.textContent = ({"game:space": "Game: Star Crew", "game:space-monster": "Game: Star Crew, monster fight", "game:kart": "Game: Heide Kart", "game:screen": "Screen in the heath"})[v] || v; sel.appendChild(o);
   }
-  sel.value = keep && vids.includes(keep) ? keep : (pl.current || vids[0]);
+  sel.value = keep && vids.includes(keep) ? keep : (pl.current || (pl.videos || [])[0] || vids[0]);
 }
 function renderHB() {
   const hb = state.heartbeats[state.sel];
@@ -677,7 +686,54 @@ function renderDevices(devices) {
     list.append(row);
   }
 }
+const GATE_TEXT = {checking: "checking", ok: "picture OK", look: "check by eye",
+                   repairing: "repairing", failed: "no picture"};
+function renderGamepads(g) {
+  if (!g) return;
+  const list = g.controllers.map(p => `${p.name} (${p.address.slice(-5)}): ${p.connected ? "connected" : "off"}` +
+    (p.battery == null ? "" : `, battery ${p.battery} %`));
+  if (g.error) list.unshift(`Bluetooth error: ${g.error}`);
+  if (g.pairing) list.unshift(`Hold the pair button on the controller until the Xbox logo flashes quickly (${g.seconds} s left)`);
+  const status = document.getElementById("gamepad-status");
+  status.style.whiteSpace = "pre-line";
+  status.textContent = list.join("\n") || "No controllers paired";
+}
+function renderGate(gate) {
+  const panel = document.getElementById("room-gate");
+  if (!panel) return;
+  panel.hidden = !gate || !gate.staff || !["starting", "checking"].includes(gate.state);
+  if (!gate) return;
+  document.getElementById("gate-message").textContent = gate.message;
+  document.getElementById("gate-faults").textContent = gate.message;
+  if (!gate.staff && ["starting", "checking"].includes(gate.state))
+    document.getElementById("playback-status").textContent = gate.message;
+  document.getElementById("gate-confirm").disabled = !gate.can_confirm;
+  const list = document.getElementById("gate-projectors");
+  const rows = gate.projectors.map(p => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `gate-${p.status}`;
+    b.dataset.projector = p.nr;
+    b.disabled = p.status === "repairing";
+    b.title = p.detail;
+    const nr = document.createElement("strong"); nr.textContent = p.nr;
+    const text = document.createElement("span");
+    text.textContent = `${p.name} · ${GATE_TEXT[p.status] || p.status}`;
+    b.append(nr, text);
+    b.onclick = () => {
+      if (confirm(`Restart projector ${p.nr} (${p.name})?`))
+        send({cmd: "room_gate", action: "repair", projector: p.nr});
+    };
+    return b;
+  });
+  list.replaceChildren(...rows);
+}
 window.addEventListener("load", () => {
+  document.getElementById("pair-gamepads").onclick = () => send({cmd: "pair_gamepads"});
+  document.getElementById("gate-start").onclick = () => send({cmd: "room_gate", action: "start"});
+  document.getElementById("gate-confirm").onclick = () => send({cmd: "room_gate", action: "confirm"});
+  document.getElementById("gate-curtains").onclick = () => send({cmd: "room_gate", action: "curtains"});
+  document.getElementById("gate-stop").onclick = () => send({cmd: "stop"});
   document.querySelectorAll("[data-device]").forEach(b => {
     b.onclick = () => send({cmd: "room_device", target: b.dataset.device, action: b.dataset.action});
   });

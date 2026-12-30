@@ -29,3 +29,19 @@ def test_full_hd_request_does_not_use_low_preferred_mode_or_interlacing():
 def test_refresh_selection_avoids_30_hz_and_accepts_5994():
     slow,correct=mode(1920,1080,30),mode(1920,1080,59.94)
     assert select_mode([slow,correct],'1920x1080@60') is correct
+
+
+def test_1280x800_uses_the_lower_hdmi_clock_and_other_modes_stay():
+    from drm_kms import drmModeModeInfo
+    from shared.display_modes import reduce_blanking, refresh
+    advertised = drmModeModeInfo(clock=83500, hdisplay=1280, hsync_start=1352, hsync_end=1480, htotal=1680,
+                                 vdisplay=800, vsync_start=803, vsync_end=809, vtotal=831, vrefresh=60, flags=6)
+    mode = reduce_blanking(select_mode([advertised], '1280x800@60'))
+    assert (mode.clock, mode.hdisplay, mode.vdisplay, mode.flags) == (71000, 1280, 800, 9)
+    assert mode.hdisplay < mode.hsync_start < mode.hsync_end < mode.htotal
+    assert mode.vdisplay < mode.vsync_start < mode.vsync_end < mode.vtotal
+    assert abs(refresh(mode) - 59.91) < .01
+    hd = drmModeModeInfo(clock=74250, hdisplay=1280, htotal=1650, vdisplay=720, vtotal=750, flags=5)
+    assert reduce_blanking(hd).clock == 74250
+    low = drmModeModeInfo(clock=71000, hdisplay=1280, htotal=1440, vdisplay=800, vtotal=823, flags=9)
+    assert reduce_blanking(low).htotal == 1440

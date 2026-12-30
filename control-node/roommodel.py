@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import threading
 import sys
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.calibration import validate_field
 
 DEFAULT_PATH = Path(__file__).with_name("room-model.json")
+CALIBRATION = ("source_region", "mesh", "blend", "color", "black")
 
 
 def _default_edge() -> dict:
@@ -59,13 +61,28 @@ class RoomModel:
     def __init__(self, path: Path = DEFAULT_PATH):
         self.path = Path(path)
         self._lock = threading.RLock()
+        state = os.environ.get("IMMERSIVE_STATE_DIR")
+        # The calibration a person approved by eye. Nothing here ever writes it.
+        self.approved_path = Path(state) / "room-model-approved.json" if state else self.path.with_name("room-model-approved.json")
         self.model: dict = self._load()
 
     # ---- load / save -----------------------------------------------------
     def _load(self) -> dict:
-        if self.path.exists():
-            with self.path.open() as f:
-                return json.load(f)
+        for path in (self.path, self.approved_path):
+            try:
+                with path.open() as f:
+                    model = json.load(f)
+                if not isinstance(model, dict):
+                    raise ValueError("not a room model")
+            except FileNotFoundError:
+                continue
+            except ValueError as exc:
+                print(f"[roommodel] {path} is damaged: {exc}")
+                path.replace(path.with_suffix(".damaged"))
+                continue
+            if path != self.path:
+                print("[roommodel] using the approved calibration")
+            return model
         model = {"version": 0, "show": "", "media": "", "loop": True, "nodes": []}
         return model
 
@@ -82,12 +99,15 @@ class RoomModel:
             for entry in self.model.get("nodes", []):
                 for field in ("mesh", "blend", "color", "source_region"):
                     validate_field(field, entry[field])
+                validate_field("black", entry.get("black", {}))
             if bump:
                 self.model["version"] = int(self.model.get("version", 0)) + 1
             tmp = self.path.with_suffix(".json.tmp")
             with tmp.open("w") as f:
                 json.dump(self.model, f, indent=2, allow_nan=False)
                 f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())                     # a power cut leaves the old file or the new one, never half
             tmp.replace(self.path)
             if commit:
                 self._git_commit(message)
@@ -110,6 +130,22 @@ class RoomModel:
             print("[roommodel] git not found; saved file but did not commit")
         except subprocess.CalledProcessError as e:
             print(f"[roommodel] git add failed: {e.stderr.decode().strip()}")
+
+    def restore_approved(self) -> list[str]:
+        """Bring back the approved calibration of every projector; everything else stays."""
+        with self.approved_path.open() as f:
+            approved = {n["node"]: n for n in json.load(f)["nodes"]}
+        with self._lock:
+            nodes = [n for n in self.model.get("nodes", []) if n["node"] in approved]
+            for entry in nodes:
+                for field in CALIBRATION:
+                    value = approved[entry["node"]].get(field, {})
+                    validate_field(field, value)
+            for entry in nodes:
+                for field in CALIBRATION:
+                    entry[field] = copy.deepcopy(approved[entry["node"]].get(field, {}))
+            self.save("approved calibration restored")
+            return [n["node"] for n in nodes]
 
     # ---- queries ---------------------------------------------------------
     def nodes(self) -> list[str]:

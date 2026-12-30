@@ -107,3 +107,16 @@ h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .thumb { height: 38px; aspect-ratio: auto; }
 .thumb .lbl { position: static; display: block; padding: 10px; background: none; }
 #stage { background-color: #111820; background-image: linear-gradient(#283442 1px, transparent 1px), linear-gradient(90deg, #283442 1px, transparent 1px); background-size: 40px 40px; }
+
+/* Room check before every show */
+#room-gate { position: fixed; inset: 5vh 5vw auto; z-index: 50; max-height: 88vh; overflow: auto;
+  padding: 20px; background: #14181d; color: #eee; border: 2px solid #e0a030; border-radius: 10px; }
+#room-gate[hidden] { display: none; }
+#gate-message { font-size: 1.2em; }
+#gate-projectors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+#gate-projectors button { display: flex; gap: 10px; align-items: center; min-height: 52px; }
+#gate-projectors strong { font-size: 1.6em; }
+#gate-projectors .gate-ok { border-color: #3c9; }
+#gate-projectors .gate-look { border-color: #e0a030; }
+#gate-projectors .gate-failed { border-color: #e44; background: #511; }
+#gate-projectors .gate-repairing { opacity: .7; }

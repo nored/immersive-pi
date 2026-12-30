@@ -31,6 +31,12 @@ uniform vec2 u_blend_bottom;
 // Black-level lift per edge (added inside that edge's non-overlap region).
 uniform vec4 u_black_lift;   // left, right, top, bottom
 
+// Measured black map: light this projector adds so that overlaps do not stand out.
+uniform sampler2D u_black_map;
+uniform float u_black_peak;      // 0 = no map
+uniform float u_black_toe;       // picture values up to here give no light on this projector
+uniform vec2 u_out_size;
+
 // Colour trim.
 uniform vec3 u_gain;
 uniform float u_gamma;
@@ -125,6 +131,19 @@ void main() {
     liftAmt = max(liftAmt, u_black_lift.z * step(u_blend_top.x,    1.0 - v_edge.y));
     liftAmt = max(liftAmt, u_black_lift.w * step(u_blend_bottom.x, v_edge.y));
     c = max(c, vec3(liftAmt) * alpha + vec3(liftAmt) * (1.0 - alpha));
+
+    // 5. black map, over the projector's own pixels. Light adds up, encoded
+    // values do not. The noise hides the steps between the few darkest levels.
+    if (u_black_peak > 0.0) {
+        vec2 at = gl_FragCoord.xy / u_out_size;
+        vec3 add = texture2D(u_black_map, vec2(at.x, 1.0 - at.y)).rgb * u_black_peak;
+        if (add.r + add.g + add.b > 0.0) {
+            vec3 picture = pow(max(c - u_black_toe, 0.0), vec3(2.2));
+            vec3 extra = pow(max(add - u_black_toe, 0.0), vec3(2.2));
+            c = u_black_toe + pow(picture + extra, vec3(1.0 / 2.2));
+            c += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+        }
+    }
 
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }

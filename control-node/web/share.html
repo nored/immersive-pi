@@ -1,0 +1,87 @@
+<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bildschirm teilen</title>
+<style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#2a1f30;color:#f4eef6;font:18px/1.5 system-ui,sans-serif}
+main{width:min(30rem,92vw);text-align:center;padding:2rem 0}h1{font-size:1.9rem;margin:0 0 .5rem}p{margin:.6rem 0;color:#d9cbe0}
+input{width:11rem;font:600 2.6rem/1.2 ui-monospace,monospace;letter-spacing:.4rem;text-align:center;padding:.5rem;border-radius:.8rem;border:2px solid #8d6a9f;background:#1b1420;color:#fff}
+button{display:block;width:100%;margin:1.4rem 0 .4rem;padding:1rem;font:600 1.25rem system-ui;border:0;border-radius:.8rem;background:#b56bc9;color:#1b1020;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}#stop{background:#f0c36a}#say{min-height:3.2em}#pad{display:grid;grid-template-columns:repeat(3,1fr);gap:.6rem;margin:1.2rem 0;touch-action:none;user-select:none}#pad button{margin:0;padding:.8rem .2rem;font-size:1.05rem;background:#5d4469;color:#fff}#pad button:active{background:#b56bc9}#pad .wall{background:#3d2d47;border:2px solid #8d6a9f}#pad span{align-self:center;color:#d9cbe0;font-size:.95rem}[hidden]{display:none!important}:focus-visible{outline:3px solid #fff;outline-offset:3px}</style></head>
+<body><main><h1 id="title"></h1><div id="ask"><p><label for="code" id="hint"></label></p><input id="code" inputmode="numeric" autocomplete="off" maxlength="4" autofocus></div>
+<button id="go" disabled></button><div id="pad" hidden><span></span><button class="wall" data-wall="180"></button><span></span><button class="wall" data-wall="90"></button><button data-home="1"></button><button class="wall" data-wall="270"></button><span></span><button class="wall" data-wall="0"></button><span></span>
+<button data-move="0,0,-1">−</button><button data-move="0,1,0">↑</button><button data-move="0,0,1">+</button><button data-move="-1,0,0">←</button><button data-move="0,-1,0">↓</button><button data-move="1,0,0">→</button></div><button id="stop" hidden></button><p id="say" role="status"></p></main>
+<script id="worker" type="text/plain">
+let ws,encoder,config,base=null,last=null,lastAt=0,lastKey=0,count=0,running=false,timer,address;
+const say=(what,more)=>postMessage({what,...more});
+function line(){ws=new WebSocket(address);ws.binaryType='arraybuffer';ws.onopen=()=>say('open');ws.onclose=()=>{const was=running;halt();say(was?'lost':'closed')};
+ ws.onmessage=e=>{const m=JSON.parse(e.data);if('code' in m)say('code',{ok:m.code});if('start' in m)say('start',{ok:m.start});if(m.walls)say('walls',{walls:m.walls});if(m.key){lastKey=0;if(running)put(performance.now())}}}
+function halt(){running=false;clearInterval(timer);last=null;config=null;if(encoder&&encoder.state!=='closed')encoder.close();encoder=null}
+const WAYS=[['avc1.640028','realtime'],['avc1.4d0028','realtime'],['avc1.42e028','realtime'],['avc1.42e028','quality'],['avc1.42e01f','quality']];let way=null;
+// Browsers promise settings which their encoder then refuses (Firefox on a Mac): only a picture that came out counts.
+async function works(c,f){let out=0,bad=false;const e=new VideoEncoder({output:()=>out++,error:()=>bad=true});
+ try{e.configure(c);const v=new VideoFrame(f,{timestamp:0});e.encode(v,{keyFrame:true});v.close();await Promise.race([e.flush(),new Promise(r=>setTimeout(r,2500))])}catch(x){bad=true}
+ if(e.state!=='closed')e.close();return out>0&&!bad}
+async function choose(f){const w=f.displayWidth,h=f.displayHeight,k=Math.min(1,1920/w,1080/h),size={width:Math.max(64,Math.floor(w*k/2)*2),height:Math.max(64,Math.floor(h*k/2)*2)};
+ for(const one of way?[way]:WAYS){const c={codec:one[0],...size,bitrate:1e7,framerate:30,latencyMode:one[1],avc:{format:'annexb'}};
+  if(await works(c,f)){way=one;return {...c,from:w+'x'+h}}}return null}
+let choosing=false,canvas,brush;
+// A captured screen may come in any range of brightness and colours; painted once, it is plain sRGB in the right size.
+function paint(f,c){if(!canvas||canvas.width!==c.width||canvas.height!==c.height){canvas=new OffscreenCanvas(c.width,c.height);brush=canvas.getContext('2d',{alpha:false,colorSpace:'srgb'});brush.imageSmoothingQuality='high'}
+ brush.drawImage(f,0,0,c.width,c.height)}
+async function frame(f){const now=performance.now();
+ if(!running||choosing||now-lastAt<28||ws.bufferedAmount>1500000){f.close();return}
+ const key=f.displayWidth+'x'+f.displayHeight;
+ if(!config||config.from!==key){choosing=true;const c=await choose(f);choosing=false;if(!running){f.close();return}
+  if(!c){f.close();halt();say('unable');return}
+  config=c;const {from,...plain}=c;if(encoder&&encoder.state!=='closed')encoder.close();
+  encoder=new VideoEncoder({output:(chunk,meta)=>{const s=meta&&meta.decoderConfig&&meta.decoderConfig.colorSpace;
+    if(s)ws.send(JSON.stringify({colour:[['smpte170m','bt470bg'].includes(s.matrix),!!s.fullRange]}));
+    const b=new Uint8Array(chunk.byteLength);chunk.copyTo(b);if(ws.readyState===1)ws.send(b)},error:()=>{halt();say('unable')}});encoder.configure(plain);lastKey=0}
+ paint(f,config);f.close();last=true;put(now)}
+function put(now){if(!last||!encoder||encoder.state!=='configured'||encoder.encodeQueueSize>2)return;const full=!lastKey||now-lastKey>2000;if(full)lastKey=now;
+ const v=new VideoFrame(canvas,{timestamp:Math.round(now*1000)});encoder.encode(v,{keyFrame:full});v.close();lastAt=now}
+async function read(stream){const r=stream.getReader();for(;;){const {done,value}=await r.read();if(done||!running){if(value)value.close();r.cancel().catch(()=>{});return}await frame(value)}}
+onmessage=e=>{const m=e.data;
+ if(m.address){address=m.address;line()}if(m.again&&ws.readyState>1)line();if(m.code&&ws.readyState===1)ws.send(JSON.stringify({code:m.code}));if(m.start)ws.send(JSON.stringify({start:true}));if(m.steer&&ws.readyState===1)ws.send(JSON.stringify({steer:m.steer}));
+ if(m.stream||m.track||m.pull){running=true;config=null;timer=setInterval(()=>{const n=performance.now();if(m.pull)say('tick');if(running&&n-lastAt>400&&ws.bufferedAmount<1500000)put(n)},33);
+  if(m.stream)read(m.stream);else if(m.track)read(new MediaStreamTrackProcessor({track:m.track}).readable)}
+ if(m.frame)frame(m.frame);if(m.halt){halt();ws.close()}};
+postMessage({what:'ready',reader:typeof MediaStreamTrackProcessor!=='undefined',able:typeof VideoEncoder!=='undefined'});
+</script>
+<script>
+const $=i=>document.getElementById(i),de=navigator.language.startsWith('de'),T=(g,e)=>de?g:e;document.documentElement.lang=de?'de':'en';
+document.title=$('title').textContent=T('Bildschirm teilen','Share your screen');$('hint').textContent=T('Code von der Wand eingeben','Enter the code from the wall');
+$('go').textContent=T('Bildschirm auswählen','Choose what to share');$('stop').textContent=T('Teilen beenden','Stop sharing');
+const names={180:T('Vorne','Front'),90:T('Links','Left'),270:T('Rechts','Right'),0:T('Hinten','Back')},labels={'0,0,-1':T('kleiner','smaller'),'0,0,1':T('größer','bigger'),'0,1,0':T('hoch','up'),'0,-1,0':T('runter','down'),'-1,0,0':T('nach links','left'),'1,0,0':T('nach rechts','right')};
+const steer=m=>w.postMessage({steer:m}),still=()=>steer({move:[0,0,0]});
+for(const b of document.querySelectorAll('#pad button')){const d=b.dataset;
+ if(d.wall){b.textContent=names[d.wall];b.onclick=()=>steer({wall:+d.wall})}else if(d.home){b.textContent=T('Start','Reset');b.onclick=()=>steer({home:true})}
+ else{const move=d.move.split(',').map(Number);b.setAttribute('aria-label',labels[d.move]);b.title=labels[d.move];b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);steer({move})};b.onpointerup=b.onpointercancel=still;
+  b.onkeydown=e=>{if((e.key===' '||e.key==='Enter')&&!e.repeat)steer({move})};b.onkeyup=b.onblur=still}}
+const KEYS={w:[0,1,0],ArrowUp:[0,1,0],s:[0,-1,0],ArrowDown:[0,-1,0],a:[-1,0,0],ArrowLeft:[-1,0,0],d:[1,0,0],ArrowRight:[1,0,0],'+':[0,0,1],'=':[0,0,1],'-':[0,0,-1]},held=new Set();
+const pushed=()=>{const m=[0,0,0];for(const k of held)KEYS[k].forEach((v,i)=>m[i]=Math.max(-1,Math.min(1,m[i]+v)));steer({move:m})},keyOf=e=>e.key.length===1?e.key.toLowerCase():e.key;
+onkeydown=e=>{const k=keyOf(e);if($('pad').hidden||e.metaKey||e.ctrlKey||e.altKey||!KEYS[k])return;e.preventDefault();if(!held.has(k)){held.add(k);pushed()}};
+onkeyup=e=>{if(held.delete(keyOf(e)))pushed()};onblur=()=>{if(held.size){held.clear();pushed()}};
+let ok=false,stream=null,video=null,has={},wanted=false,opened=false;const say=t=>$('say').textContent=t;
+const w=new Worker(URL.createObjectURL(new Blob([$('worker').textContent],{type:'text/javascript'})));
+function show(on){$('stop').hidden=$('pad').hidden=!on;$('go').hidden=$('ask').hidden=on;$('go').disabled=!ok}
+function end(text){if(stream)stream.getTracks().forEach(t=>t.stop());stream=video=null;wanted=false;ok=false;$('code').value='';show(false);say(text||'')}
+$('code').oninput=()=>{const c=$('code').value=$('code').value.replace(/\D/g,'');ok=false;$('go').disabled=true;if(c.length===4){if(opened)w.postMessage({code:c});else w.postMessage({again:true})}};
+$('code').onkeydown=e=>{if(e.key==='Enter'&&ok)$('go').click()};
+$('go').onclick=async()=>{try{stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:30,max:30},width:{max:3840},height:{max:2160}},audio:false})}
+ catch(e){say(e.name==='NotAllowedError'?T('Nichts ausgewählt. Am Mac muss der Browser den Bildschirm aufnehmen dürfen: Systemeinstellungen, Datenschutz und Sicherheit.','Nothing chosen. On a Mac the browser must be allowed to record the screen: System Settings, Privacy and Security.'):T('Dieser Browser gibt den Bildschirm nicht frei.','This browser does not hand out the screen.'));return}
+ stream.getVideoTracks()[0].onended=()=>{w.postMessage({halt:true});end(T('Teilen beendet.','Sharing has ended.'))};wanted=true;w.postMessage({start:true})};
+$('stop').onclick=()=>{w.postMessage({halt:true});end(T('Teilen beendet.','Sharing has ended.'))};
+async function begin(){const track=stream.getVideoTracks()[0];track.contentHint='detail';
+ if(typeof MediaStreamTrackProcessor!=='undefined'){const s=new MediaStreamTrackProcessor({track}).readable;w.postMessage({stream:s},[s])}
+ else if(has.reader){const t=track.clone();w.postMessage({track:t},[t])}
+ else{video=document.createElement('video');video.muted=true;video.srcObject=stream;await video.play();w.postMessage({pull:true})}
+ show(true);say(T('Dein Bildschirm ist im Raum. Lass diese Seite offen. Verschieben geht hier mit den Knöpfen, WASD oder den Pfeiltasten.','Your screen is in the room. Keep this page open. Move it here with the buttons, WASD or the arrow keys.'))}
+w.onmessage=e=>{const m=e.data;switch(m.what){
+ case 'ready':has=m;if(!m.able||!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia){$('ask').hidden=$('go').hidden=true;say(T('Das geht mit einem Laptop oder Computer, in Chrome, Edge, Firefox oder Safari. Handys geben ihren Bildschirm nicht an Webseiten frei.','This works on a laptop or computer, in Chrome, Edge, Firefox or Safari. Phones do not hand their screen to web pages.'));return}w.postMessage({address:'wss://'+location.host+'/line'});break;
+ case 'open':opened=true;if($('code').value.length===4)w.postMessage({code:$('code').value});break;
+ case 'code':ok=m.ok;$('go').disabled=!ok;say(ok?'':T('Der Code stimmt nicht. Er steht an der Wand.','That code is not right. It is on the wall.'));break;
+ case 'start':if(!wanted)break;if(m.ok)begin();else{const c=$('code').value;end(T('Alle vier Wände sind gerade belegt.','All four walls are in use.'));$('code').value=c}break;
+ case 'walls':for(const b of document.querySelectorAll('.wall')){b.disabled=m.walls.includes(+b.dataset.wall);b.title=b.disabled?T('Hier teilt schon jemand','Somebody else is sharing here'):''}break;
+ case 'tick':if(video&&video.readyState>1){try{const f=new VideoFrame(video,{timestamp:performance.now()*1000});w.postMessage({frame:f},[f])}catch(e){}}break;
+ case 'unable':w.postMessage({halt:true});end(T('Dieser Browser kann das Bild nicht umwandeln. Bitte Chrome, Edge oder Safari benutzen.','This browser cannot encode the picture. Please use Chrome, Edge or Safari.'));break;
+ case 'lost':opened=false;end(T('Der Raum hat die Verbindung beendet.','The room has closed the connection.'));break;
+ case 'closed':opened=false;break}};
+</script></body></html>

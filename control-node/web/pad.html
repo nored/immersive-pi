@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Controller</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<style>
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none;touch-action:none;background:#070a14;color:#e8eefc;font:600 18px system-ui,sans-serif}
+#top{position:fixed;inset:0 0 auto 0;padding:max(14px,env(safe-area-inset-top)) 20px 0;display:flex;justify-content:space-between;gap:12px;align-items:center}
+#role{font-size:24px}#info{opacity:.75;font-variant-numeric:tabular-nums}
+#stick,#fire{position:fixed;border-radius:50%;bottom:max(6vh,24px)}
+#stick{left:6vw;width:min(38vw,56vh);height:min(38vw,56vh);border:3px solid #33436b;background:#0d1326}
+#knob{position:absolute;left:50%;top:50%;width:38%;height:38%;margin:-19%;border-radius:50%;background:var(--c,#7f8db3)}
+#fire{right:6vw;width:min(32vw,46vh);height:min(32vw,46vh);border:0;background:var(--c,#7f8db3);color:#05070d;font:800 26px system-ui;touch-action:none}
+#drift{position:fixed;right:6vw;top:22vh;width:min(32vw,46vh);padding:26px 0;font-size:24px;touch-action:none}#drift.on{background:#40bfff;color:#05070d}
+#fire.on{filter:brightness(1.4)}
+button.small{background:#18213c;color:#e8eefc;border:1px solid #33436b;border-radius:10px;padding:10px 14px;font:600 16px system-ui}
+</style></head><body>
+<div id="top"><div><div id="role">Connecting</div><div id="info"></div></div>
+<div><button class="small" id="swap" hidden>Hand over helm</button> <button class="small" id="start">Start Star Crew</button> <button class="small" id="karts">Start Heide Kart</button></div></div>
+<div id="stick"><div id="knob"></div></div><button class="small" id="drift" hidden>DRIFT</button><button id="fire">JOIN</button>
+<script>
+const $=id=>document.getElementById(id),COLOURS=["#40bfff","#ff7333","#59ff73","#ff59d9"];
+const id=Math.random().toString(36).slice(2,12);
+let ws,touch={x:0,y:0,fire:false,swap:false,drift:false},last="",sent=0,mine=null,playing=false;
+function connect(){
+  ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");
+  ws.onopen=()=>{ws.send(JSON.stringify({role:"web",hello:"pad"}));last=""};
+  ws.onclose=()=>{mine=null;$("role").textContent="Connecting";setTimeout(connect,1500)};
+  ws.onmessage=e=>{const m=JSON.parse(e.data);
+    if(m.show)playing=m.show.playing&&String(m.show.media).startsWith("game:");
+    if(m.type==="game"){playing=true;mine=m.crew["web-"+id]||null;
+      $("info").textContent=m.kart?m.info:`Hull ${m.hull} %  Score ${m.score}  Sector ${m.sector}`;
+      const alone=Object.keys(m.crew).length===1;
+      $("fire").textContent=!mine?"JOIN":mine.role==="driver"?"THROW":mine.role==="pilot"&&!alone?"BOOST":"FIRE";
+      $("swap").hidden=!(mine&&mine.role==="pilot"&&!alone)}
+    if(m.type==="error")$("info").textContent=m.message;
+    $("role").textContent=!playing?"No game running":!mine?"Press JOIN":mine.role==="driver"?"You drive a kart":mine.role==="pilot"?"You fly the ship":"You are a gunner";
+    $("start").hidden=$("karts").hidden=playing;$("drift").hidden=!(mine&&mine.role==="driver");
+    document.body.style.setProperty("--c",mine?COLOURS[mine.colour]:"#7f8db3")};
+}
+for(const [button,media] of [["start","game:space"],["karts","game:kart"]])$(button).onclick=()=>{ws.send(JSON.stringify({cmd:"play_media",media}));$("info").textContent="Starting the room"};
+const stick=$("stick");let finger=null;
+function move(e){const r=stick.getBoundingClientRect();let x=(e.clientX-r.left-r.width/2)/(r.width/2),y=(e.clientY-r.top-r.height/2)/(r.height/2);
+  const n=Math.max(1,Math.hypot(x,y));touch.x=x/n;touch.y=-y/n;$("knob").style.transform=`translate(${touch.x*130}%,${-touch.y*130}%)`}
+stick.onpointerdown=e=>{finger=e.pointerId;stick.setPointerCapture(finger);move(e)};
+stick.onpointermove=e=>{if(e.pointerId===finger)move(e)};
+stick.onpointerup=stick.onpointercancel=e=>{if(e.pointerId===finger){finger=null;touch.x=touch.y=0;$("knob").style.transform=""}};
+const hold=(b,k)=>{b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);touch[k]=true;b.classList.add("on")};b.onpointerup=b.onpointercancel=()=>{touch[k]=false;b.classList.remove("on")}};
+hold($("fire"),"fire");hold($("swap"),"swap");hold($("drift"),"drift");
+/* A controller paired with this phone, tablet or computer works too. */
+function tick(){let s={...touch,x2:0,y2:0,join:false};
+  for(const g of navigator.getGamepads?navigator.getGamepads():[])if(g&&g.connected){const b=i=>!!(g.buttons[i]&&(g.buttons[i].pressed||g.buttons[i].value>.4));
+    const dx=(b(15)?1:0)-(b(14)?1:0),dy=(b(12)?1:0)-(b(13)?1:0);
+    if(Math.hypot(g.axes[0],g.axes[1])>.16){s.x=g.axes[0];s.y=-g.axes[1]}if(dx||dy){s.x=dx;s.y=dy}
+    if(g.axes.length>3&&Math.hypot(g.axes[2],g.axes[3])>.16){s.x2=Math.round(g.axes[2]*100)/100;s.y2=-Math.round(g.axes[3]*100)/100}
+    const kart=mine&&mine.role==="driver";if(kart){s.throw=s.fire||b(7);s.gas=b(0);s.brake=b(1)}s.fire=s.fire||b(0)||b(7)||(!kart&&b(5));s.drift=s.drift||(kart&&(b(4)||b(5)||b(6)));s.join=b(9);s.swap=s.swap||b(3);break}
+  s.x=Math.round(s.x*100)/100;s.y=Math.round(s.y*100)/100;
+  const text=JSON.stringify({cmd:"pad",pad:id,...s}),now=performance.now();
+  if(ws&&ws.readyState===1&&(text!==last||now-sent>1000)){ws.send(text);last=text;sent=now}
+  requestAnimationFrame(tick)}
+connect();tick();
+document.addEventListener("visibilitychange",()=>{if(document.hidden){touch={x:0,y:0,fire:false,swap:false,drift:false}}});
+if("wakeLock" in navigator)document.addEventListener("pointerdown",()=>navigator.wakeLock.request("screen").catch(()=>{}),{once:true});
+</script></body></html>

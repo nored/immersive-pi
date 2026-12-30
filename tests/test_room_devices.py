@@ -80,11 +80,14 @@ def test_sleep_cancels_waiting_play_and_keeps_nodes_in_standby(tmp_path):
             commands.append((target, action))
         ctl.devices.ready = ready
         ctl.devices.command = command
+        async def nothing(): pass
+        ctl.gate._wait_for_nodes = ctl.gate._fresh_signals = nothing  # no simulated Pis here
         start = ctl._start_task = asyncio.create_task(ctl._play_request('test.mp4'))
         await entered.wait()
         await asyncio.wait_for(ctl.cmd_hibernate(), 1)
         assert start.cancelled()
-        assert commands == [('panorama', 'off'), ('praesi', 'off')]
+        assert commands == [('curtain/1', 'zu'), ('curtain/2', 'zu'),
+                            ('panorama', 'off'), ('praesi', 'off')]
         assert {'cmd': 'sleep', 'poweroff': False, 'standby': True} in messages
         assert ctl.show['playing'] is False
     asyncio.run(run())
@@ -148,7 +151,10 @@ def test_stop_cancels_direct_http_start_and_wake(tmp_path, operation):
         async def ready(notify):
             entered.set()
             await asyncio.Event().wait()
-        ctl.devices.ready = ready
+        async def command(target, action): pass
+        ctl.devices.ready, ctl.devices.command = ready, command
+        async def nothing(): pass
+        ctl.gate._wait_for_nodes = ctl.gate._fresh_signals = nothing  # no simulated Pis here
         # HTTP calls these methods directly, without the WS _play_request task.
         start = asyncio.create_task(ctl.cmd_play_media('test.mp4') if operation == 'play' else ctl.cmd_wake())
         await asyncio.wait_for(entered.wait(), 1)

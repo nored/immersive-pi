@@ -51,6 +51,12 @@ def validate_field(field, value):
                 raise ValueError('blend values must be finite')
             if not 0 <= e.get('width', 0) <= 1 or e.get('gamma', 2.2) <= 0:
                 raise ValueError('blend widths must be within 0–1 and gamma must be positive')
+    elif field == 'black':
+        if value and not (all(isinstance(value.get(k), int) and 2 <= value[k] <= 1280 for k in ('cols', 'rows'))
+                          and value.get('channels', 1) in (1, 3) and number(value.get('peak')) and 0 < value['peak'] <= 1
+                          and number(value.get('toe', 0)) and 0 <= value.get('toe', 0) < 1 and isinstance(value.get('data'), str)
+                          and value.get('filter', '') in ('', 'up') and len(value['data']) <= 1_500_000):
+            raise ValueError('black map needs cols, rows, peak and packed data')
     else:
         raise ValueError('unsupported calibration field')
 

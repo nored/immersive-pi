@@ -36,8 +36,19 @@
     <span id="version">v—</span>
     <span id="conn" class="conn down">offline</span>
     <button id="save" class="go">Save + commit</button>
+    <button id="restore-calibration" title="Bring back the calibration that was approved by eye, for all projectors">Restore default calibration</button>
   </div>
 </header>
+
+<section id="room-gate" role="dialog" aria-labelledby="gate-title" hidden>
+  <h2 id="gate-title">Room check</h2>
+  <p id="gate-message" role="status"></p>
+  <div id="gate-projectors"></div>
+  <p class="hint">Tap a projector whose number is missing to repair it. A repair takes several minutes.</p>
+  <button id="gate-confirm" class="go" type="button" disabled>All 12 numbers visible, curtains closed</button>
+  <button id="gate-curtains" type="button">Close curtains again</button>
+  <button id="gate-stop" class="warn" type="button">Cancel</button>
+</section>
 
 <main>
   <!-- Node health and room controls -->
@@ -48,6 +59,10 @@
     </div>
     <details id="room-devices"><summary>Room devices</summary>
     <div id="device-status" role="status">Not configured</div>
+    <button id="gate-start" type="button">Staff check: show projector numbers</button>
+    <div id="gate-faults" role="status"></div>
+    <button id="pair-gamepads" type="button">Pair Xbox controllers</button>
+    <div id="gamepad-status" role="status"></div>
     <div id="device-controls">
       <button data-device="panorama" data-action="on">Panorama on</button>
       <button data-device="panorama" data-action="off">Panorama off</button>
