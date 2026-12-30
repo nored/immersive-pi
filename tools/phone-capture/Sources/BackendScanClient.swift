@@ -11,7 +11,7 @@ struct ProjectorCaptureCoverage: Identifiable {
 
 @MainActor
 final class BackendScanClient: ObservableObject {
-    @Published var address = "dortmund-control.local:8080"
+    @Published var address = Bundle.main.object(forInfoDictionaryKey: "RoomControl") as? String ?? "room-control.local:8080"
     @Published var connected = false
     @Published var connecting = false
     @Published var status = "Not connected to the room."

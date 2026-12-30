@@ -125,3 +125,23 @@ def test_a_whole_pi_comes_back(pi, tmp_path):
     (folder / 'control.tar.gz').write_bytes(data[:-20])
     with pytest.raises(SystemExit):
         backup.restore(folder, 'control', pi)
+
+
+def test_a_login_is_tried_again_after_a_timeout_but_a_dead_pi_ends_it(monkeypatch):
+    calls = []
+
+    def ssh(answers):
+        def run(*_, **__):
+            calls.append(1)
+            code, error = answers.pop(0)
+            return subprocess.CompletedProcess([], code, b'done', error)
+        return run
+    timeout = (255, b'port 22: Operation timed out')
+    monkeypatch.setattr(backup.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(backup.subprocess, 'run', ssh([timeout, (5, b''), (0, b'')]))
+    assert backup.Pi('pi', 'x').run('true') == b'done' and len(calls) == 3
+    calls.clear()
+    monkeypatch.setattr(backup.subprocess, 'run', ssh([timeout] * 9))
+    with pytest.raises(RuntimeError, match='timed out'):
+        backup.Pi('pi', 'x').run('true')
+    assert len(calls) == 3

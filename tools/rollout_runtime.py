@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage or activate a coordinated Dortmund runtime release, with fleet rollback.
+"""Stage or activate a coordinated runtime release, with fleet rollback.
 
 Default mode only stages and validates. --activate-staged uses a previously
 staged report and refuses to replace an activation attempt. Playback must be
@@ -9,23 +9,28 @@ from pathlib import Path
 import argparse
 import sys,subprocess,concurrent.futures,shlex,base64,json,hashlib,time,urllib.request
 repository=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(repository/'tools'))
+sys.path[:0]=[str(repository/'tools'),str(repository)]
+from shared import site_config
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--addresses',type=Path,required=True)
-parser.add_argument('--password-file',type=Path,required=True)
-parser.add_argument('--admin-password-file',type=Path,required=True)
+parser.add_argument('--site',type=Path,help='another file than site.json')
 parser.add_argument('--report',type=Path,default=repository/'diagnostics/runtime-rollout-latest.json')
 parser.add_argument('--archive',type=Path,default=repository/'diagnostics/runtime-release.tar.gz')
 parser.add_argument('--activate',action='store_true')
 parser.add_argument('--activate-staged',action='store_true')
 args=parser.parse_args()
+try:
+ site=site_config.load(args.site)
+ password_file,admin_password_file=site.password_file('root'),site.password_file('admin')
+ if not password_file or not admin_password_file:raise site_config.SiteError('site.json must name root_password_file and admin_password_file')
+except site_config.SiteError as exc:sys.exit(str(exc))
+master=site.control
 from runtime_release import build, classify_activation
 report_path=args.report
 report_path.parent.mkdir(parents=True,exist_ok=True)
 archive=args.archive
 package=build(repository,archive)
 release=package['release']
-hosts=json.loads(args.addresses.read_text())
+hosts=site.pis
 installer=(repository/'tools/runtime_release.py').read_bytes()
 archive_data=archive.read_bytes()
 reuse = args.activate_staged
@@ -37,7 +42,7 @@ else:
  report={'package':package,'stage':{},'activate':{},'status':{},'errors':[],'phase':'staging'}
 def save():report_path.write_text(json.dumps(report,indent=2)+'\n')
 def ssh(host,command,code=None,timeout=35):
- command_args=['/opt/homebrew/bin/sshpass','-f',str(args.password_file),'ssh','-o','ControlMaster=no','-o','StrictHostKeyChecking=accept-new','-o','NumberOfPasswordPrompts=1','-o','ConnectTimeout=8','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=2','-o','PubkeyAuthentication=no','-o','PreferredAuthentications=password','root@'+hosts[host],command]
+ command_args=['/opt/homebrew/bin/sshpass','-f',str(password_file),'ssh','-o','ControlMaster=no','-o','StrictHostKeyChecking=accept-new','-o','NumberOfPasswordPrompts=1','-o','ConnectTimeout=8','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=2','-o','PubkeyAuthentication=no','-o','PreferredAuthentications=password','root@'+hosts[host],command]
  for attempt in range(3):
   r=subprocess.run(command_args,input=code,text=True,capture_output=True,timeout=timeout)
   if r.returncode==0:return r.stdout
@@ -47,16 +52,16 @@ def ssh(host,command,code=None,timeout=35):
   raise RuntimeError(host+': '+r.stderr[-5000:]+'\n'+r.stdout[-2000:])
  raise AssertionError('unreachable')
 def remote(host,action):
- command=shlex.join(['python3','/tmp/immersive-runtime-release.py',action,release,'--host',host])
+ command=shlex.join(['python3','/tmp/immersive-runtime-release.py',action,release,'--host',host,'--role',site.role(host)])
  return json.loads(ssh(host,command,timeout=100).strip().splitlines()[-1])
 def stage(host):
- code='expected='+repr(host)+'\n'+'''import socket,base64,subprocess
+ code='expected='+repr(host)+'\nrole='+repr(site.role(host))+'\n'+'''import socket,base64,subprocess
 from pathlib import Path
 assert socket.gethostname()==expected,'Hostname mismatch'
 '''
  code+="Path('/tmp/immersive-runtime-release.py').write_bytes(base64.b64decode("+repr(base64.b64encode(installer).decode())+"))\n"
  code+="Path('/tmp/immersive-runtime-release.tar.gz').write_bytes(base64.b64decode("+repr(base64.b64encode(archive_data).decode())+"))\n"
- code+="subprocess.run(['python3','/tmp/immersive-runtime-release.py','stage','/tmp/immersive-runtime-release.tar.gz','--host',expected],check=True)\n"
+ code+="subprocess.run(['python3','/tmp/immersive-runtime-release.py','stage','/tmp/immersive-runtime-release.tar.gz','--host',expected,'--role',role],check=True)\n"
  return json.loads(ssh(host,'python3 -',code,timeout=70).strip().splitlines()[-1])
 def batch(hostnames,function,field):
  failed=[]
@@ -71,13 +76,13 @@ def batch(hostnames,function,field):
    save()
  if failed:raise RuntimeError(str(failed))
 def systemctl(host,action):
- role='control' if host=='dortmund-control' else 'render'
+ role=site.role(host)
  ssh(host,shlex.join(['systemctl',action,'immersive-'+role+'.service']),timeout=100)
  return {'host':host,'action':action}
-password=args.admin_password_file.read_text().strip()
+password=admin_password_file.read_text().strip()
 auth='Basic '+base64.b64encode(('admin:'+password).encode()).decode()
 def api(path):
- req=urllib.request.Request('http://'+hosts['dortmund-control']+':8080'+path,headers={'Authorization':auth})
+ req=urllib.request.Request('http://'+hosts[master]+':8080'+path,headers={'Authorization':auth})
  with urllib.request.urlopen(req,timeout=5) as response:return json.load(response)
 def assert_room_idle():
  health=api('/api/health')
@@ -88,14 +93,14 @@ def assert_room_idle():
   # Query older controllers through their existing capture protocol. Use the
   # master's installed WebSocket dependency; the rollout host needs none.
   code="import asyncio,json,websockets\nasync def main():\n async with websockets.connect('ws://127.0.0.1:8080/ws',open_timeout=5) as ws:\n  await ws.send(json.dumps({'role':'capture','hello':'runtime-rollout','protocol':1}))\n  await ws.send(json.dumps({'cmd':'capture_catalog','request_id':'rollout-check'}))\n  while True:\n   reply=json.loads(await asyncio.wait_for(ws.recv(),5))\n   if reply.get('request_id')=='rollout-check':\n    if reply.get('type')!='capture_catalog' or type(reply.get('busy')) is not bool:\n     raise RuntimeError('Cannot verify phone scan state')\n    print(json.dumps({'busy':reply['busy']}));return\nasyncio.run(main())\n"
-  busy=json.loads(ssh('dortmund-control','python3 -',code))['busy']
+  busy=json.loads(ssh(master,'python3 -',code))['busy']
  if busy:raise RuntimeError('A phone scan is running; refusing activation')
  return health
 # First stage code and validate all devices without stopping their applications.
 save()
 if not reuse:batch(list(hosts),stage,'stage')
 health=assert_room_idle()
-slaves=[h for h in hosts if h!='dortmund-control']
+slaves=[h for h in hosts if h!=master]
 report['phase']='staged';save()
 if not args.activate and not reuse:
  print('All thirteen hosts staged. Activation not requested.',flush=True);sys.exit(0)
@@ -116,14 +121,14 @@ if plan=='recovery_required':
 assert_room_idle()
 try:
  report['phase']='stopping';report['stop']={};save()
- systemctl('dortmund-control','stop')
+ systemctl(master,'stop')
  batch(slaves,lambda h:systemctl(h,'stop'),'stop')
  report['phase']='activating';save()
  batch(slaves,lambda h:remote(h,'activate'),'activate')
- report['activate']['dortmund-control']=remote('dortmund-control','activate');save()
+ report['activate'][master]=remote(master,'activate');save()
  report['start']={}
  batch(slaves,lambda h:systemctl(h,'start'),'start')
- systemctl('dortmund-control','start')
+ systemctl(master,'start')
  report['phase']='verifying';save()
  deadline=time.monotonic()+60
  while True:

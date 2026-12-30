@@ -9,6 +9,7 @@ class RoomDevices:
     def __init__(self, config=None):
         self.config = config or {}
         self.base = self.config.get('base_url', '').rstrip('/')
+        self.room = self.config.get('room') or 'dortmund'      # the room's name in the Node-RED paths
         self.snapshot = {'enabled': bool(self.base), 'beamer': [], 'error': None,
                          'updated_at': None}
         self.lock = asyncio.Lock()
@@ -46,7 +47,7 @@ class RoomDevices:
             return self.snapshot
         async with self.lock:
             try:
-                data = await self._request('/projector/dortmund/status')
+                data = await self._request(f'/projector/{self.room}/status')
                 if not isinstance(data, dict) or not isinstance(data.get('beamer'), list):
                     raise ValueError('invalid projector status response')
                 self.snapshot = {**data, 'enabled': True, 'error': None,
@@ -59,11 +60,11 @@ class RoomDevices:
         if not self.base:
             raise RuntimeError('Room device API is not configured')
         if target in ('panorama', 'praesi') and action in ('on', 'off'):
-            path = f'/projector/dortmund/{target}/{action}'
+            path = f'/projector/{self.room}/{target}/{action}'
         elif target.startswith('beamer/') and target[7:] in {str(n) for n in range(1, 14)} and action in ('on', 'off'):
-            path = f'/projector/dortmund/{target}/{action}'
+            path = f'/projector/{self.room}/{target}/{action}'
         elif target in ('curtain/1', 'curtain/2') and action in ('auf', 'zu'):
-            path = f'/curtain/dortmund/{target[8:]}/{action}'
+            path = f'/curtain/{self.room}/{target[8:]}/{action}'
         else:
             raise ValueError('Unknown room device or action')
         async with self.lock:

@@ -48,7 +48,7 @@ def test_failed_activation_restores_existing_files_and_removes_new_files(tmp_pat
     mapping={'app/agent.py':active/'agent.py','app/new.py':active/'new.py'}
     monkeypatch.setattr(release,'ROOT',active)
     monkeypatch.setattr(release,'BACKUPS',tmp_path/'backups')
-    monkeypatch.setattr(release,'host_role',lambda expected:'render')
+    monkeypatch.setattr(release,'host_role',lambda expected,role:None)
     monkeypatch.setattr(release,'targets',lambda identifier,role:(staged,manifest,mapping))
     calls=[]
     failed=False
@@ -61,7 +61,7 @@ def test_failed_activation_restores_existing_files_and_removes_new_files(tmp_pat
         return SimpleNamespace(returncode=3 if 'is-active' in command else 0)
     monkeypatch.setattr(release.subprocess,'run',run)
     with pytest.raises(RuntimeError,match='configuration failed'):
-        release.activate('test-release','node')
+        release.activate('test-release','node','render')
     assert (active/'agent.py').read_text()=='old runtime'
     assert (active/'runtime-manifest.json').read_text()=='old manifest'
     assert not (active/'new.py').exists()

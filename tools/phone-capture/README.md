@@ -73,9 +73,9 @@ session as incomplete rather than continuing with absent depth.
 
 ## Guided scanning with live coverage
 
-Build 3 connects to the existing backend `/ws` endpoint. Enter
-`dortmund-control.local:8080` (or the master's local IP), allow local-network
-access and tap Connect. The backend and all configured render nodes need
+Build 3 connects to the existing backend `/ws` endpoint. Run
+`python3 tools/room_site.py apps` before the build, and the app already knows the control
+Pi's address from `site.json`. Allow local-network access and tap Connect. The backend and all configured render nodes need
 `phone_scan_v1` support. The room must already be awake, with projectors
 confirmed on by the configured room API.
 

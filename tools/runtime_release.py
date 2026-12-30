@@ -60,17 +60,16 @@ def classify_activation(probes, release):
     return 'new'
 
 
-def host_role(expected):
+def host_role(expected, role):
     if socket.gethostname() != expected:
         raise RuntimeError('SSH target hostname does not match deployment plan')
-    role = 'control' if expected == 'dortmund-control' else 'render'
     if Path('/run/immersive/role').read_text().strip() != role:
         raise RuntimeError('Boot role does not match deployment plan')
     return role
 
 
-def stage(archive, expected):
-    role=host_role(expected)
+def stage(archive, expected, role):
+    host_role(expected,role)
     with tarfile.open(archive) as source:
         manifest=json.load(source.extractfile('manifest.json'))
         release=manifest['release']
@@ -130,8 +129,8 @@ def targets(release,role):
     return root,manifest,result
 
 
-def activate(release,expected):
-    role=host_role(expected);root,manifest,mapping=targets(release,role)
+def activate(release,expected,role):
+    host_role(expected,role);root,manifest,mapping=targets(release,role)
     unit='immersive-'+role+'.service'
     if subprocess.run(['systemctl','is-active','--quiet',unit]).returncode==0:
         raise RuntimeError('Stop the role service before activating a release')
@@ -162,13 +161,13 @@ def activate(release,expected):
         subprocess.run(['systemctl','daemon-reload'],check=True)
         subprocess.run(['/usr/bin/immersive-config.sh'],check=True,capture_output=True)
     except BaseException:
-        rollback(release,expected)
+        rollback(release,expected,role)
         raise
     return {'host':expected,'role':role,'release':release,'activated':True,'backup':str(backup)}
 
 
-def rollback(release,expected):
-    role=host_role(expected);backup=BACKUPS/('immersive-release-'+release)
+def rollback(release,expected,role):
+    host_role(expected,role);backup=BACKUPS/('immersive-release-'+release)
     previous=json.loads((backup/'restore.json').read_text())
     subprocess.run(['systemctl','stop','immersive-'+role+'.service'],check=True)
     for name,existed in previous.items():
@@ -181,8 +180,8 @@ def rollback(release,expected):
     return {'host':expected,'rolled_back':True}
 
 
-def status(release,expected):
-    role=host_role(expected);root,manifest,mapping=targets(release,role)
+def status(release,expected,role):
+    host_role(expected,role);root,manifest,mapping=targets(release,role)
     mismatches=[str(dst) for src,dst in mapping.items() if not dst.is_file() or digest(dst.read_bytes())!=manifest['files'][src]]
     unit='immersive-'+role+'.service'
     state=subprocess.check_output(['systemctl','show',unit,'-p','ActiveState','-p','NRestarts'],text=True)
@@ -202,13 +201,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest='command',required=True)
     p=sub.add_parser('build');p.add_argument('--repository',type=Path,default=Path.cwd());p.add_argument('--out',type=Path,required=True)
-    p=sub.add_parser('stage');p.add_argument('archive',type=Path);p.add_argument('--host',required=True)
+    p=sub.add_parser('stage');p.add_argument('archive',type=Path);p.add_argument('--host',required=True);p.add_argument('--role',choices=('control','render'),required=True)
     for command in ('activate','rollback','status'):
-        p=sub.add_parser(command);p.add_argument('release');p.add_argument('--host',required=True)
+        p=sub.add_parser(command);p.add_argument('release');p.add_argument('--host',required=True);p.add_argument('--role',choices=('control','render'),required=True)
     args=parser.parse_args()
     if args.command=='build':result=build(args.repository,args.out)
-    elif args.command=='stage':result=stage(args.archive,args.host)
-    else:result=globals()[args.command](args.release,args.host)
+    elif args.command=='stage':result=stage(args.archive,args.host,args.role)
+    else:result=globals()[args.command](args.release,args.host,args.role)
     print(json.dumps(result),flush=True)
 
 

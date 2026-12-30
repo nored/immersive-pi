@@ -1,0 +1,12 @@
+{
+  "control": "room-control",
+  "pis": {
+    "room-control": "192.0.2.10",
+    "room-slave-1": "192.0.2.11",
+    "room-slave-2": "192.0.2.12"
+  },
+  "node_red": "http://192.0.2.20:1880",
+  "node_red_room": "room",
+  "root_password_file": "diagnostics/private/root-password",
+  "admin_password_file": "diagnostics/private/admin-password"
+}

@@ -29,3 +29,6 @@ venv/
 # bundled media: keep the test clip, ignore uploads
 control-node/media/*
 !control-node/media/test.mp4
+# addresses and password files of the real room
+/site.json
+/tools/Site.local.xcconfig

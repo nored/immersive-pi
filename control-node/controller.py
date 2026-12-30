@@ -34,6 +34,7 @@ from shared.media_package import load_plan, validate_tile_coverage
 
 import powerctl
 from room_devices import RoomDevices
+from shared import site_config
 from start_operation import managed_start
 from phone_scan import PhoneScan
 from room_gate import RoomGate
@@ -145,7 +146,7 @@ class Controller:
         # Hibernation / Node-RED power control.
         self.power = powerctl.make(room.model.get("power"))
         self.power_cfg = room.model.get("power", {}) or {}
-        self.devices = RoomDevices(room.model.get("room_devices"))
+        self.devices = RoomDevices(site_config.room_devices(room.model.get("room_devices")))
         self._room_operation = asyncio.Lock()
         self.power_state = "awake"          # awake | hibernating
         self._was_playing = False

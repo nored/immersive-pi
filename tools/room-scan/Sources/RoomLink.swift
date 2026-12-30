@@ -5,7 +5,7 @@ import Foundation
 final class RoomLink {
     enum Show: String { case pattern, black, odd, even }
 
-    private let address = URL(string: "ws://" + (UserDefaults.standard.string(forKey: "room") ?? "room-control.local:8080") + "/ws")!
+    private let address = URL(string: "ws://" + (UserDefaults.standard.string(forKey: "room") ?? Bundle.main.object(forInfoDictionaryKey: "RoomControl") as? String ?? "room-control.local:8080") + "/ws")!
     private let queue: DispatchQueue
     private var socket: URLSessionWebSocketTask?
     private var wanted: Show?

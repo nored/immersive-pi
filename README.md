@@ -11,6 +11,9 @@ its warp + blend + colour from a room-model the control node pushes, so the
 installation can be recalibrated — and a single swapped projector re-calibrated —
 without touching the other nodes.
 
+New to the project? Start with [`docs/HANDOVER.md`](docs/HANDOVER.md). The working rules for
+people & coding agents are in [`skills/immersive-room/SKILL.md`](skills/immersive-room/SKILL.md).
+
 ## What it does
 
 - **Real-time warp / blend / colour** — per node, an NxM control-point mesh
@@ -54,7 +57,9 @@ control-node/   clock_master.py  controller.py  roommodel.py  powerctl.py
                 autocalib/  web/  room-model.json
 test-media/     make_pan_clip.sh
 yocto/          meta-immersive    # appliance image (A/B + OTA)
-docs/           DEPLOY  FLEET  AUTOCALIB  HIBERNATION  ENROLLMENT
+docs/           HANDOVER  DEPLOY  FLEET  AUTOCALIB  HIBERNATION  ENROLLMENT
+room/           room-model.json   # approved calibration of the room
+skills/         immersive-room    # working rules for contributors
 ```
 
 ## Running
@@ -97,23 +102,44 @@ on the wall. **Save + commit** persists accepted edits; applying or downloading
 a source draft does not automatically save it. The generator's `--overlap`
 uses a fraction of each projector's output width, rather than panorama width.
 
+### Room addresses
+
+One private file holds all addresses of a room. Copy `site.example.json` to `site.json` and
+fill it in. Git ignores it. The installer, the backup, the media & calibration tools and both
+iPad apps read it.
+
+| Entry | Meaning |
+|---|---|
+| `control` | name of the control Pi, one of the names in `pis` |
+| `pis` | host name and address of all Pis, nothing else |
+| `control_host` | optional, how the render Pis find the control Pi; default `<control>.local` |
+| `node_red`, `node_red_room` | the Node-RED server & the room's name in its paths |
+| `root_password_file`, `admin_password_file` | files with one password each, relative to `site.json` |
+
+    python3 tools/room_site.py check          # is the file right?
+    python3 tools/room_site.py apps           # before building an iPad app
+    python3 tools/room_site.py apply          # compare the Pis with the file
+    python3 tools/room_site.py --yes apply    # write the values, then restart these Pis
+
+`IMMERSIVE_SITE` or `--site` selects another file, for a second room.
+
 ### Saved room and restore
 
 `room/room-model.json` is the approved calibration of all 12 projectors: picture
 geometry, overlaps, colours and the grey correction. Network details are left out.
 To put it back onto the control Pi (its service restarts, a running show ends):
 
-    python3 tools/room-backup/room_backup.py calibration room/room-model.json <control-pi>
+    python3 tools/room-backup/room_backup.py calibration room/room-model.json
 
 The full backup holds every file the Pis have beyond the SD card image, with
 passwords and keys, and stays out of git under `diagnostics/`. Films are not in it.
 
-    python3 tools/room-backup/room_backup.py save addresses.json diagnostics/room-backup-<date>
-    python3 tools/room-backup/room_backup.py restore diagnostics/room-backup-<date> <name> <address>
+    python3 tools/room-backup/room_backup.py save diagnostics/room-backup-<date>
+    python3 tools/room-backup/room_backup.py restore diagnostics/room-backup-<date> <name>
 
 After a dead SD card, write the `-fixed` image from `releases/` to a new card, start
-the Pi and run `restore` with its name and new address. The Pi then restarts.
-The tool needs `sshpass` and asks for the root password.
+the Pi, enter its new address in `site.json` and run `restore` with its name. The Pi then
+restarts. The tool needs `sshpass`. Addresses and the password file come from `site.json`.
 
 ## Notes
 
@@ -149,18 +175,18 @@ also tests panorama wrapping. Shared media clocks do not provide HDMI genlock.
 ### Dortmund room devices
 
 The controller proxies Node-RED from the same UI; browsers need only the control
-node URL. Add this block to the existing room-model JSON (preserve its nodes and
-calibration):
+node URL. `tools/room_site.py` writes the server from `site.json` to the control Pi. Without
+that file, the controller uses this block of the room model:
 
 ```json
 "room_devices": {
-  "base_url": "http://node-red.example:1880",
+  "base_url": "http://<node-red>:1880",
   "ready_timeout_s": 180
 }
 ```
 
-Without this block, projector integration is disabled. The controller polls
-`/projector/dortmund/status` every three seconds. The UI distinguishes actual
+Without either, projector integration is disabled. The controller polls
+`/projector/<room>/status` every three seconds. The UI distinguishes actual
 state (`ist`), requested target (`ziel`), reachability and errors. Failed reads
 retain the previous values marked stale; they cannot satisfy playback readiness.
 
@@ -207,6 +233,9 @@ node health and frame progress; calibration uses the local mesh editor and
 patterns on the actual projectors. Legacy image messages are discarded.
 
 ## Room media and current validation
+
+This section dates from November 2026. The approved calibration of 29 December 2026 in
+`room/room-model.json` replaces what it says about calibration. `docs/HANDOVER.md` has the current state.
 
 The Dortmund installation uses twelve identical **1280×800** outputs. The five
 downloaded real 360° films cover underwater kelp/fish, sea lions, a snowy-city

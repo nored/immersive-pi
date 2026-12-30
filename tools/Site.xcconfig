@@ -1,0 +1,4 @@
+// Address of the control Pi for the iPad apps. tools/room_site.py apps writes the private file.
+// The apps fall back to this name when that file is missing.
+ROOM_CONTROL = room-control.local:8080
+#include? "Site.local.xcconfig"

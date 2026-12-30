@@ -10,7 +10,7 @@ WebSocket (same commands as the calibration website) and its media upload.
 """
 from __future__ import annotations
 
-import json, os, pickle, shutil, subprocess, tempfile, threading, time, traceback, urllib.request
+import json, os, pickle, shutil, subprocess, sys, tempfile, threading, time, traceback, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -26,7 +26,9 @@ import solve_wall
 from quality import validate_candidate
 
 PORT = int(os.environ.get("PORT", "8099"))
-CTL_HOST = os.environ.get("CTL_HOST", "dortmund-control.local")
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from shared import site_config  # noqa: E402
+CTL_HOST = os.environ.get("CTL_HOST") or site_config.load().control_address
 HTTP_PORT = int(os.environ.get("CTL_HTTP_PORT", "8080"))
 WORK = Path(os.environ.get("WORK", str(Path(__file__).with_name("calib-work")))); WORK.mkdir(exist_ok=True)
 BINS_X, BINS_Y = 40, 25

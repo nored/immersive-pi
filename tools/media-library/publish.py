@@ -11,6 +11,7 @@ from urllib.parse import quote
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from shared.media_package import load_plan
+from shared import site_config
 
 
 def upload(host,path):
@@ -87,9 +88,10 @@ async def play_if_current(host,old,new,expected):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('manifest',type=Path);p.add_argument('--addresses',type=Path,required=True);p.add_argument('--password-file',type=Path,required=True);p.add_argument('--report',type=Path,required=True);p.add_argument('--replace-current');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('manifest',type=Path);p.add_argument('--site',type=Path,help='another file than site.json');p.add_argument('--report',type=Path,required=True);p.add_argument('--replace-current');a=p.parse_args()
     package=json.loads(a.manifest.read_text());nodes=package['nodes'];load_plan(a.manifest.parent,a.manifest.name,list(nodes))
-    addresses=json.loads(a.addresses.read_text());master=addresses['dortmund-control']
+    site=site_config.load(a.site);addresses=site.pis;master=site.control_address;password=site.password_file('root')
+    if not password:p.error('site.json must name root_password_file')
     report={'manifest':a.manifest.name,'phase':'uploading_clips','uploaded':[],'precache':{},'errors':[]}
     def save():a.report.write_text(json.dumps(report,indent=2)+'\n')
     save()
@@ -99,7 +101,7 @@ def main():
             print(json.dumps({'uploaded_clips':len(report['uploaded']),'total':len(nodes)}),flush=True)
         report['phase']='precaching_nodes';save()
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            futures={pool.submit(stage,node,addresses[node],master,asset,a.password_file):node for node,asset in nodes.items()}
+            futures={pool.submit(stage,node,addresses[node],master,asset,password):node for node,asset in nodes.items()}
             for future in concurrent.futures.as_completed(futures):
                 node=futures[future];report['precache'][node]=future.result();save();print(json.dumps({'cached_node':node}),flush=True)
         upload(master,a.manifest);report['phase']='published';save()

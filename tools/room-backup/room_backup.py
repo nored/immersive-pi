@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Save everything the Pis of a room hold beyond the SD card image, and put it back.
 
-  save ADDRESSES FOLDER          one archive per Pi, plus the calibration on its own
-  restore FOLDER NAME ADDRESS    all files of one Pi; it restarts afterwards
-  calibration FILE ADDRESS       only the calibration, onto the control Pi
-  publish FILE TARGET            the calibration without network details
+  save FOLDER            one archive per Pi, plus the calibration on its own
+  restore FOLDER NAME    all files of one Pi; it restarts afterwards
+  calibration FILE       only the calibration, onto the control Pi
+  publish FILE TARGET    the calibration without network details
 
-ADDRESSES is a JSON file {"name": "ip address"}. The archives hold passwords and
+The addresses & the root password file come from site.json. The archives hold passwords and
 keys, so keep the folder private. Films are not part of it.
 """
 import argparse
@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'control-node'), str(ROOT)]
 from roommodel import CALIBRATION                      # noqa: E402
 from shared.calibration import validate_field          # noqa: E402
+from shared import site_config                         # noqa: E402
 
 MODEL = 'opt/immersive/control-node/room-model.json'
 APPROVED = 'var/lib/immersive/room-model-approved.json'
@@ -85,7 +86,8 @@ class Pi:
                '-o', 'LogLevel=ERROR', f'root@{self.address}', command]
         for attempt in range(8):                       # the Pis turn away some logins at random
             done = subprocess.run(ssh, input=data, capture_output=True, env={**os.environ, 'SSHPASS': self.password})
-            if done.returncode != 5 and not (done.returncode == 255 and b'denied' in done.stderr):
+            slow = done.returncode == 255 and b'timed out' in done.stderr and attempt < 2     # nothing has run yet
+            if done.returncode != 5 and not slow and not (done.returncode == 255 and b'denied' in done.stderr):
                 break
             time.sleep(1)
         if done.returncode:
@@ -189,23 +191,31 @@ def publish(file, target):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--password-file', type=Path, help='root password of the Pis; asked for when left out')
+    ap.add_argument('--password-file', type=Path, help='root password of the Pis; default: the file named in site.json, else a prompt')
+    ap.add_argument('--site', type=Path, help='another file than site.json')
     sub = ap.add_subparsers(dest='what', required=True)
-    for name, fields in (('save', ('addresses', 'folder')), ('restore', ('folder', 'name', 'address')),
-                         ('calibration', ('file', 'address')), ('publish', ('file', 'target'))):
+    for name, fields in (('save', ('folder',)), ('restore', ('folder', 'name')), ('calibration', ('file',)),
+                         ('publish', ('file', 'target'))):
         p = sub.add_parser(name)
         for field in fields:
-            p.add_argument(field, type=str if field in ('name', 'address') else Path)
+            p.add_argument(field, type=str if field == 'name' else Path)
     a = ap.parse_args()
     if a.what == 'publish':
         return publish(a.file, a.target)
-    password = a.password_file.read_text().strip() if a.password_file else getpass.getpass('Root password of the Pis: ')
+    try:
+        site = site_config.load(a.site)
+        file = a.password_file or site.password_file('root')
+    except site_config.SiteError as exc:
+        raise SystemExit(str(exc))
+    if a.what == 'restore' and a.name not in site.pis:
+        raise SystemExit(f'site.json has no Pi called {a.name}')
+    password = file.read_text().strip() if file else getpass.getpass('Root password of the Pis: ')
     if a.what == 'save':
-        save(json.loads(a.addresses.read_text()), a.folder, password)
+        save(site.pis, a.folder, password)
     elif a.what == 'restore':
-        restore(a.folder, a.name, Pi(a.address, password))
+        restore(a.folder, a.name, Pi(site.pis[a.name], password))
     else:
-        calibration(a.file, Pi(a.address, password))
+        calibration(a.file, Pi(site.control_address, password))
 
 
 if __name__ == '__main__':

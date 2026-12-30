@@ -383,9 +383,14 @@ def server(hand, port):
 
 if __name__ == '__main__':
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument('room'), a.add_argument('control'), a.add_argument('--port', type=int, default=8765)
+    a.add_argument('room'), a.add_argument('control', nargs='?', help='host:port, default: the control Pi in site.json'), a.add_argument('--port', type=int, default=8765)
     a.add_argument('--state', type=Path, help='file that keeps the lines'), a.add_argument('--start', nargs='*', default=[], help='files of measure.py to begin with')
     a = a.parse_args()
+    if not a.control:
+        import sys
+        sys.path.append(str(Path(__file__).resolve().parents[2]))
+        from shared import site_config
+        a.control = f'{site_config.load().control_address}:8080'
     walls = M.Walls(a.control)
     walls.patience = 8
     hand = Hand(B.Room(json.load(open(a.room))), walls, a.state, a.start)

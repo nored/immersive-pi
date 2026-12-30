@@ -1254,9 +1254,14 @@ def serve(session, port):
 
 if __name__ == '__main__':
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument('room'), a.add_argument('control'), a.add_argument('--port', type=int, default=8765), a.add_argument('--keep', type=Path)
+    a.add_argument('room'), a.add_argument('control', nargs='?', help='host:port, default: the control Pi in site.json'), a.add_argument('--port', type=int, default=8765), a.add_argument('--keep', type=Path)
     a.add_argument('--state', type=Path, help='file that keeps the corrections found so far')
     a = a.parse_args()
+    if not a.control:
+        import sys
+        sys.path.append(str(Path(__file__).resolve().parents[2]))
+        from shared import site_config
+        a.control = f'{site_config.load().control_address}:8080'
     if a.keep:
         a.keep.mkdir(parents=True, exist_ok=True)
     session = Session(B.Room(json.load(open(a.room))), Walls(a.control), a.state, a.keep)
