@@ -93,6 +93,34 @@ LINES = {
     'VIEW  ADD PLAYERS': 'VIEW  WEITERE SPIELER',
     'RING MISSED': 'RING VERPASST',
     'MAIN CANNON  HIT': 'HAUPTKANONE  TREFFER',
+    # Helicopter
+    'HELICOPTER OVER THE HEATH': 'HUBSCHRAUBER ÜBER DER HEIDE',
+    'PRESS A TO FLY RESCUE MISSIONS': 'A DRÜCKEN UND RETTUNG FLIEGEN',
+    'PRESS A TO FLY AGAIN': 'A DRÜCKEN UND NOCHMAL FLIEGEN',
+    'MISSING HIKER': 'WANDERER VERMISST',
+    'HEATH FIRE': 'HEIDEBRAND',
+    'RUNAWAY SHEEP': 'HEIDSCHNUCKEN AUSGEBÜXT',
+    'WINCH RESCUE IN THE WOODS': 'WINDENRETTUNG IM WALD',
+    'MISSION COMPLETE': 'EINSATZ GESCHAFFT',
+    'DUTY COMPLETE': 'DIENST BEENDET',
+    'TOO LATE': 'ZU SPÄT',
+    'HELICOPTER LOST': 'HUBSCHRAUBER VERLOREN',
+    'A NEW ONE IS READY AT THE HOSPITAL': 'EIN NEUER STEHT AM LAZARETT BEREIT',
+    'PULL UP': 'HOCHZIEHEN',
+    'ON TO THE NEXT MISSION': 'WEITER ZUM NÄCHSTEN EINSATZ',
+    'FLY TO THE HOSPITAL': 'ZUM LAZARETT FLIEGEN',
+    'LAND ON THE H AT THE HOSPITAL': 'AUF DEM H AM LAZARETT LANDEN',
+    'LAND BESIDE THE ORANGE SMOKE': 'NEBEN DEM ORANGEN RAUCH LANDEN',
+    'HOLD STILL   THE HIKER IS COMING': 'STEHEN BLEIBEN   DER WANDERER KOMMT',
+    'HOVER ABOVE THE RED SMOKE': 'ÜBER DEM ROTEN RAUCH SCHWEBEN',
+    'LOWER   CLOSE ABOVE THE TREES': 'TIEFER   DICHT ÜBER DIE BÄUME',
+    'FETCH WATER FROM THE POND': 'WASSER AUS DEM TEICH HOLEN',
+    'LOWER   DOWN TO THE WATER': 'TIEFER   BIS ZUM WASSER',
+    'HOLD RT   WATER ON THE FLAMES': 'RT HALTEN   WASSER AUF DIE FLAMMEN',
+    'BEST CREWS EVER': 'EWIGE BESTENLISTE',
+    'EDGE OF THE HEATH   TURN AROUND': 'RAND DER HEIDE   BITTE UMDREHEN',
+    'LEFT STICK   FORWARD AND TURN': 'LINKER STICK   VORWÄRTS UND DREHEN',
+    'RIGHT STICK   UP AND DOWN': 'RECHTER STICK   HOCH UND RUNTER',
     # Pairing a controller
     'BLUETOOTH IS NOT WORKING': 'BLUETOOTH GEHT NICHT',
     'CONTROLLER FOUND   CONNECTING': 'CONTROLLER GEFUNDEN   VERBINDE',
@@ -110,7 +138,15 @@ def _any(words):
 
 WHO, CUP, PLACE = _any(DRIVERS), _any(CUPS), r'(\d)(?:ST|ND|RD|TH)'
 AT = _any({**CUPS, **COURSES})
+MISSION = {n: LINES[n] for n in ('MISSING HIKER', 'HEATH FIRE', 'RUNAWAY SHEEP', 'WINCH RESCUE IN THE WOODS')}
 RULES = [(re.compile(pattern), change) for pattern, change in (
+    (r'MISSION (\d) OF (\d)', lambda m: f'EINSATZ {m[1]} VON {m[2]}'),
+    (r'TIME (\d+:\d\d)', lambda m: f'ZEIT {m[1]}'),
+    (r'WATER (\d+) %', lambda m: f'WASSER {m[1]} %'),
+    (r'TAKING WATER (\d+) %', lambda m: f'WASSER AUFNEHMEN {m[1]} %'),
+    (r'HOLD STEADY   WINCH (\d+) %', lambda m: f'RUHIG HALTEN   WINDE {m[1]} %'),
+    (r'DRIVE THE SHEEP TO THE FOLD   (\d+) OF (\d+)', lambda m: f'SCHAFE IN DEN PFERCH TREIBEN   {m[1]} VON {m[2]}'),
+    (rf'{_any(MISSION)}   (\d+|FAILED)', lambda m: f"{MISSION[m[1]]}   {'NICHT GESCHAFFT' if m[2] == 'FAILED' else m[2]}"),
     (f'YOU ARE THE {WHO}', lambda m: 'DU BIST ' + ' '.join(DRIVERS[m[1]])),
     (f'< {CUP} >', lambda m: f'< {CUPS[m[1]]} >'),
     (r'(\d+) RACES', lambda m: f'{m[1]} RENNEN'),
@@ -134,6 +170,7 @@ RULES = [(re.compile(pattern), change) for pattern, change in (
     (f'{_any(HITS)} FROM {WHO}', lambda m: f'{HITS[m[1]]} {"VON DER" if DRIVERS[m[2]][0] == "DIE" else "VOM"} {DRIVERS[m[2]][1]}'),
     (f'YOU HIT {WHO}', lambda m: f'{DRIVERS[m[1]][1]} GETROFFEN'),
     (r'(\S+) DRIVER( +\S+)', lambda m: f'{m[1]} FAHRER{m[2]}'),           # saved without typing a name
+    (r'HEIGHT( +\d+ M .*)', lambda m: 'HÖHE' + m[1].replace('SCORE', 'PUNKTE')),
     (r'SCORE (\d+)', lambda m: f'PUNKTE {m[1]}'),
     (r'PILOT  (\d+)', lambda m: m[0]),
     (r'GUNNER  (\d+)', lambda m: f'SCHÜTZE  {m[1]}'),

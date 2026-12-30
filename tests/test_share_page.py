@@ -79,6 +79,8 @@ def test_a_guest_shares_and_stops(room, tmp_path, stubborn):
         assert wait(lambda: tab.evaluate("!document.querySelector('#stop').hidden")), tab.inner_text("#say")
         assert wait(lambda: len(room.units) > 40), len(room.units)
         assert room.relay.channels[0].sender
+        # The names people use for the walls, and the projectors that light them: 1-3, 4-6, 7-9, 10-12.
+        assert [tab.inner_text(f'[data-wall="{w}"]') for w in (180, 270, 0, 90)] in (['Vorne', 'Rechts', 'Hinten', 'Links'], ['Front', 'Right', 'Back', 'Left'])
         tab.click('[data-wall="270"]')
         assert wait(lambda: round(room.screen.hung[0].goal[0]) == 270)
         assert tab.locator('#pad').is_visible()

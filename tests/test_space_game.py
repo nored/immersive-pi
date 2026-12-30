@@ -411,7 +411,7 @@ def master(tmp_path):
 
 def test_game_starts_like_a_film_reaches_every_node_and_stops(master):
     async def run():
-        assert master.playlist()['games'] == ['game:kart', 'game:screen', 'game:space', 'game:space-monster']
+        assert master.playlist()['games'] == ['game:heli', 'game:kart', 'game:screen', 'game:space', 'game:space-monster']
         await master.cmd_play_media('game:space')
         assert master.room_status()['state'] == 'playing'
         await master._on_web_msg(json.dumps({'cmd': 'pad', 'pad': 'x', 'fire': True}), origin='browser')

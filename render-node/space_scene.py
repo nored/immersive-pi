@@ -25,7 +25,7 @@ FONT = {k: bytes.fromhex(v) for k, v in {
     'Ä': '7815141578', 'Ö': '3845444538', 'Ü': '3C4140413C',
     '@': '324979413E', '#': '147F147F14', '!': '00005F0000',
     ' ': '0000000000', '+': '08083E0808', '-': '4040404040',
-    '.': '0060600000', ':': '0036360000', '/': '2010080402', '<': '0814224100', '>': '0041221408'}.items()}
+    '.': '0060600000', ':': '0036360000', '/': '2010080402', '%': '2313086462', '<': '0814224100', '>': '0041221408'}.items()}
 VERTEX = '''attribute vec3 a_pos; attribute vec2 a_uv; attribute vec3 a_edge; varying vec2 v_uv; varying vec3 v_col;
 void main(){ v_uv=a_uv; v_col=a_edge; gl_Position=vec4(a_pos,1.0); }'''
 # uv beyond 5 marks a solid face; otherwise a soft round glow.

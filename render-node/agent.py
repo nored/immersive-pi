@@ -311,6 +311,8 @@ class RenderNode:
         if name == "game:kart":
             from heide_scene import HeideScene as scene, start_painter
             start_painter()
+        elif name == "game:heli":
+            from heli_scene import HeliScene as scene
         elif name == "game:screen":
             from screen_scene import ScreenScene as scene
             scene.host = self.control_host
@@ -339,6 +341,15 @@ class RenderNode:
             print(f"[{self.node}] game master went silent")
             self._end_game()
             return
+        refreshes, period = getattr(self._game, "refreshes", 1), self.display.refresh_period_ns
+        if refreshes > 1 and period:
+            now, step = time.monotonic_ns(), refreshes * period
+            due = getattr(self, "_game_due", 0)
+            if now < due <= now + step:
+                time.sleep((due - now) / 1e9)
+            else:
+                due = now                               # late, or the first picture: count from here
+            self._game_due = due + step
         started = time.monotonic_ns()
         # One frame is still waiting for its refresh; this one follows it.
         self._game.draw(self.player.clock_time_ns() + 30_000_000)

@@ -5,6 +5,7 @@ import os
 import time
 
 from gamepad import Gamepads
+from heli_game import HeliGame
 from leaderboard import Leaderboard
 from screen_share import ScreenRoom
 from space_game import SpaceGame
@@ -14,10 +15,11 @@ from wall_language import german
 GAMES = {'game:space': lambda board: SpaceGame(board=board),
          'game:space-monster': lambda board: SpaceGame(monster_first=True, board=board),
          'game:kart': lambda board: KartGame(board=board),
+         'game:heli': lambda board: HeliGame(board=board),
          'game:screen': lambda board: ScreenRoom(board)}
 STEP_S = 1 / 60
-# The room's front is the curtain with projectors 4, 5 and 6, a quarter to the right of the middle of the films.
-TURN = 90
+# Direction 180 is the front wall with projectors 1, 2 and 3; 270 the right (4 to 6), 0 the back (7 to 9), 90 the left.
+TURN = 0
 READY_S = 20
 PAIRING_S = 45          # View button during a game
 LANGUAGE_S = 120        # an empty room goes back to German after this

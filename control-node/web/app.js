@@ -620,7 +620,7 @@ function populateMedia(pl) {
   }
   for (const v of vids) {
     const o = document.createElement("option");
-    o.value = v; o.textContent = ({"game:space": "Game: Star Crew", "game:space-monster": "Game: Star Crew, monster fight", "game:kart": "Game: Heide Kart", "game:screen": "Screen in the heath"})[v] || v; sel.appendChild(o);
+    o.value = v; o.textContent = ({"game:space": "Game: Star Crew", "game:space-monster": "Game: Star Crew, monster fight", "game:kart": "Game: Heide Kart", "game:heli": "Game: Helicopter", "game:screen": "Screen in the heath"})[v] || v; sel.appendChild(o);
   }
   sel.value = keep && vids.includes(keep) ? keep : (pl.current || (pl.videos || [])[0] || vids[0]);
 }

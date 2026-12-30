@@ -28,7 +28,7 @@ function connect(){
   ws.onmessage=e=>{const m=JSON.parse(e.data);
     if(m.show)playing=m.show.playing&&String(m.show.media).startsWith("game:");
     if(m.type==="game"){playing=true;mine=m.crew["web-"+id]||null;
-      $("info").textContent=m.kart?m.info:`Hull ${m.hull} %  Score ${m.score}  Sector ${m.sector}`;
+      $("info").textContent=m.info?m.info:`Hull ${m.hull} %  Score ${m.score}  Sector ${m.sector}`;
       const alone=Object.keys(m.crew).length===1;
       $("fire").textContent=!mine?"JOIN":mine.role==="driver"?"THROW":mine.role==="pilot"&&!alone?"BOOST":"FIRE";
       $("swap").hidden=!(mine&&mine.role==="pilot"&&!alone)}

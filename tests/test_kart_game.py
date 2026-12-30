@@ -280,9 +280,9 @@ def test_kart_game_runs_in_the_room_and_every_node_hears_the_walls(master):
         await asyncio.sleep(.7)
         for node in master.fakes:
             assert next(m for m in node.got if m['cmd'] == 'game_start')['game'] == 'game:kart'
-            assert next(m for m in node.got if m['cmd'] == 'game_start')['turn'] == 90
+            assert next(m for m in node.got if m['cmd'] == 'game_start')['turn'] == 0
             state = [m for m in node.got if m['cmd'] == 'game_state'][-1]
-            assert len(state['karts']) == 4 and state['walls'] == [[w, 45.0] for w in (90, 180, 270, 0)]
+            assert len(state['karts']) == 4 and state['walls'] == [[w, 45.0] for w in (180, 270, 0, 90)]
         assert any(m.get('type') == 'game' and m.get('kart') for m in news)
         await master.cmd_stop()
     asyncio.run(run())
@@ -298,11 +298,28 @@ def test_every_wall_ends_in_its_corner():
     game = LiveGame.__new__(LiveGame); game.controller = Controller()
     names = sorted(range(12), key=lambda n: str(n + 1))          # the room lists its Pis as 1, 10, 11, 12, 2
     walls = game._corners(names)
-    assert names[1] == 9 and walls == [[90, 39.5], [180, 50.5], [270, 39.5], [0, 50.5]]
+    assert names[1] == 9 and walls == [[180, 39.5], [270, 50.5], [0, 39.5], [90, 50.5]]
     for n, (left, right) in enumerate(regions):                  # no projector reaches into another wall
         middle, half = walls[n // 3]
         centre = (left + right) / 2 - TURN
         assert abs((centre - middle + 180) % 360 - 180) + (right - left) / 2 <= half + .01
+
+
+def test_games_start_on_the_front_wall_of_the_real_room():
+    """The saved room: projector 2 looks at the middle of the front, then 5 right, 8 back, 11 left."""
+    import json
+    from live_game import LiveGame, TURN
+    regions = {n['node'].rsplit('-', 1)[1]: n['source_region'] for n in json.loads((ROOT / 'room/room-model.json').read_text())['nodes']}
+    for number, direction in (('2', 180), ('5', 270), ('8', 0), ('11', 90)):
+        middle = (regions[number]['x'] + regions[number]['w'] / 2) * 360 - TURN
+        assert abs((middle - direction + 180) % 360 - 180) < 3
+    class Room:
+        def entry_for(self, n): return {'source_region': regions[n]}
+    class Controller: room = Room()
+    game = LiveGame.__new__(LiveGame); game.controller = Controller()
+    walls = game._corners(list(regions))
+    assert [round(m / 90) * 90 % 360 for m, _ in walls] == [180, 270, 0, 90]
+    assert min(walls[1][1], walls[3][1]) > max(walls[0][1], walls[2][1]) + 5          # right and left are the long ones
 
 
 def race_at(pace, seed=5):

@@ -2,21 +2,30 @@
 
 Ground, trees and sky are baked pictures (tools/heli). A projector sees one part of the full circle; every point is
 turned into a direction, so all twelve pictures meet. The ground is a fan of cells around the helicopter, fine at hand
-and coarse far away; the trees are pictures from eight sides that turn towards the viewer."""
+and coarse far away; the trees are pictures from eight sides that turn towards the viewer.
+
+A Pi has time for each pixel only about once. So the solid cores of all trees come first, nearest first, and hide what
+is behind them; then the ground and the sky where nothing else is; last the soft leaves around the cores, farthest
+first. The list of visible trees is put together beside the drawing and reaches a little past the picture."""
 import ctypes
 import json
 import math
-import os
 from pathlib import Path
+import sys
+import time
 
 import numpy as np
 
-from space_scene import WIDTH, HEIGHT, GameScene
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from heli_things import Things, dial                    # noqa: E402
+from heli_trees import Lister                          # noqa: E402
+from shared.heli_land import Land, folder              # noqa: E402
+from space_scene import COLOURS, FONT, WIDTH, HEIGHT, GameScene      # noqa: E402
 
-TILE, TILES = 800, (4, 5)
-WEST, NORTH, WIDE = -7000.0, 10000.0, 16000.0          # the outer country in metres from the corner of the middle
-CELL, CELLS = 100, (44, 54)                            # trees are stored by squares of 100 m
-TREES_TO = 2600.0
+TILES = 4, 5                                           # baked ground pictures of 800 m
+AROUND = math.radians(9)                               # how far the list of trees turns past the picture
+CROWDED, SIZES = (330, 430), (1, .75, .6)              # so many trees at hand: back to the full and down to the smaller picture
+SLOW, CALM_S = .0362, 12                               # seconds from picture to picture that are too many; when to try the larger size again
 RINGS, SPOKES = 120, 60
 HAZE = 7500.0
 
@@ -24,7 +33,7 @@ VIEW = '''#version 300 es
 precision highp float; precision highp int; precision highp sampler2D;
 uniform vec4 u_view;                                   /* left, span, top, height of this projector in degrees */
 uniform vec3 u_eye; uniform float u_heading; uniform mat3 u_tilt;
-uniform sampler2D u_heights;
+uniform sampler2D u_heights; uniform mediump sampler2D u_sky;
 float height(vec2 p){ vec2 q=clamp(vec2(p.x+7000.0,10000.0-p.y)/10.0-0.5,vec2(0.0),vec2(1597.9)); ivec2 i=ivec2(q); vec2 f=q-vec2(i);
  return mix(mix(texelFetch(u_heights,i,0).r,texelFetch(u_heights,i+ivec2(1,0),0).r,f.x),mix(texelFetch(u_heights,i+ivec2(0,1),0).r,texelFetch(u_heights,i+ivec2(1,1),0).r,f.x),f.y); }
 vec4 onto_wall(vec3 p){                                /* p: right, up, forward as the crew sees it */
@@ -32,42 +41,53 @@ vec4 onto_wall(vec3 p){                                /* p: right, up, forward 
  float el=degrees(atan(p.y,length(p.xz))), far=max(length(p),0.5);
  vec2 at=vec2((az-u_view.x)/u_view.y*2.0-1.0,(u_view.z-el)/u_view.w*2.0-1.0);                 /* the picture's first row is its top */
  return vec4(at*far,(1.0-2.0*1.5/(far+1.5))*far,far); }
+vec4 air(vec2 way,float far){ float clear=exp(-far/%.1f); return vec4(textureLod(u_sky,vec2(0.5+atan(way.x,way.y)/6.2831853,0.80),5.0).rgb*(1.0-clear),clear); }
 vec3 seen(vec3 world){ vec3 d=world-u_eye; float s=sin(u_heading), c=cos(u_heading); return u_tilt*vec3(d.x*c-d.y*s,d.z,d.x*s+d.y*c); }
-'''
-GROUND_VERTEX = VIEW + '''in vec3 a_pos; uniform vec3 u_fan; out vec2 v_at; out float v_far; out vec2 v_bearing;
+'''.replace('%.1f', f'{HAZE:.1f}')
+GROUND_VERTEX = VIEW + '''in vec3 a_pos; uniform vec3 u_fan; out vec2 v_at; out vec4 v_air;
 void main(){ float turn=radians(u_fan.x+a_pos.x*u_fan.y-180.0)+u_heading, r=u_fan.z*pow(11000.0/u_fan.z,a_pos.y);
- vec2 way=vec2(sin(turn),cos(turn)); v_at=u_eye.xy+way*r; v_far=r; v_bearing=way; gl_Position=onto_wall(seen(vec3(v_at,height(v_at)))); }'''
-AIR = '''#version 300 es
-precision highp float; precision highp int; precision mediump sampler2D; precision mediump sampler2DArray;
-uniform sampler2D u_sky; out vec4 colour;
-vec3 haze(vec2 way){ return textureLod(u_sky,vec2(0.5+atan(way.x,way.y)/6.2831853,0.80),5.0).rgb; }
-vec3 air(vec3 c,float far,vec2 way){ return mix(haze(way),c,exp(-far/%.1f)); }
-''' % HAZE
-GROUND = AIR + '''in vec2 v_at; in float v_far; in vec2 v_bearing; uniform sampler2DArray u_ground; uniform sampler2D u_far;
+ vec2 way=vec2(sin(turn),cos(turn)); v_at=u_eye.xy+way*r; v_air=air(way,r); gl_Position=onto_wall(seen(vec3(v_at,height(v_at)))); }'''
+HEAD = '''#version 300 es
+precision highp float; precision highp int; precision mediump sampler2D; precision mediump sampler2DArray; out vec4 colour;
+'''
+GROUND = HEAD + '''in vec2 v_at; in vec4 v_air; uniform sampler2DArray u_ground; uniform sampler2D u_far;
 void main(){ vec2 q=v_at/800.0, dx=dFdx(v_at), dy=dFdy(v_at); vec3 c;
  float inside=min(min(v_at.x,2985.0-v_at.x),min(v_at.y,3995.0-v_at.y));
- if(inside>0.0){ vec2 cell=floor(q), f=q-cell; c=textureGrad(u_ground,vec3(f.x,1.0-f.y,cell.y*4.0+cell.x),vec2(dx.x,-dx.y)/800.0,vec2(dy.x,-dy.y)/800.0).rgb; }
+ if(inside>0.0){ vec2 cell=floor(q), f=clamp(q-cell,0.0004,0.9996), seam=fwidth(cell); vec3 at=vec3(f.x,1.0-f.y,cell.y*4.0+cell.x);
+  /* across a seam the chip would measure a giant step and take the blurriest picture */
+  c=seam.x+seam.y>0.0?textureLod(u_ground,at,max(0.0,log2(min(length(dx),length(dy))*5.12)+0.5)).rgb:textureGrad(u_ground,at,vec2(dx.x,-dx.y)/800.0,vec2(dy.x,-dy.y)/800.0).rgb; }
  if(inside<40.0){ vec2 u=vec2(v_at.x+7000.0,10000.0-v_at.y)/16000.0; vec3 o=textureGrad(u_far,u,vec2(dx.x,-dx.y)/16000.0,vec2(dy.x,-dy.y)/16000.0).rgb; c=inside>0.0?mix(o,c,inside/40.0):o; }
- colour=vec4(air(c,v_far,v_bearing),1.0); }'''
-TREE_VERTEX = VIEW + '''in vec3 a_pos; in vec4 a_uv; in vec2 a_edge; out vec3 v_uv; out float v_far; out vec2 v_bearing; out float v_shade;
+ colour=vec4(c*v_air.a+v_air.rgb,1.0); }'''
+TREE_VERTEX = VIEW + '''in vec3 a_pos; in vec4 a_uv; uniform int u_first; uniform sampler2D u_shapes; out vec3 v_uv; out vec4 v_air;
 void main(){ vec2 d=a_pos.xy-u_eye.xy; float far=length(d); vec2 way=d/max(far,0.1), side=vec2(way.y,-way.x);
- float corner=a_edge.x, high=a_edge.y, big=a_uv.x*1.08, turn=floor(a_uv.z*0.5), dense=a_uv.z-turn*2.0;
+ float big=a_uv.x*1.08, turn=floor(a_uv.z*0.5), dense=a_uv.z-turn*2.0;
  float view=mod(floor(atan(way.x,way.y)/0.7853982+0.5)+turn+16.0,8.0);
- vec3 p=vec3(a_pos.xy+side*(corner-0.5)*big,a_pos.z+(high-0.5)*big+a_uv.x*0.5);
- v_uv=vec3((view+0.004+corner*0.992)/8.0,0.996-high*0.992,a_uv.y); v_far=far; v_bearing=way; v_shade=mix(1.0,mix(0.42,1.0,smoothstep(0.15,0.8,high)),dense);
+ int corner=u_first==0?(gl_VertexID==9?1:gl_VertexID):u_first==1?gl_VertexID*2+2:u_first+gl_VertexID;       /* 0 core, 1 plain core, 9 frame */
+ vec2 at=u_first<0?vec2(gl_VertexID&1,gl_VertexID>>1):texelFetch(u_shapes,ivec2(corner,int(a_uv.y)*8+int(view)),0).rg;
+ vec3 p=vec3(a_pos.xy+side*(at.x-0.5)*big,a_pos.z+(at.y-0.5)*big+a_uv.x*0.5);
+ v_uv=vec3((view+0.004+at.x*0.992)/8.0,0.996-at.y*0.992,a_uv.y); v_air=air(way,far); v_air.a*=mix(1.0,mix(0.42,1.0,smoothstep(0.15,0.8,at.y)),dense);
  gl_Position=onto_wall(seen(p)); }'''
-TREE = AIR + '''in vec3 v_uv; in float v_far; in vec2 v_bearing; in float v_shade; uniform sampler2DArray u_trees;
-void main(){ vec4 c=texture(u_trees,v_uv); if(c.a<0.43) discard; colour=vec4(air(c.rgb*v_shade,v_far,v_bearing),1.0); }'''
+CORE = HEAD + '''in vec3 v_uv; in vec4 v_air; uniform sampler2DArray u_trees;
+void main(){ colour=vec4(texture(u_trees,v_uv).rgb*v_air.a+v_air.rgb,1.0); }'''
+TREE = HEAD + '''in vec3 v_uv; in vec4 v_air; uniform sampler2DArray u_trees;
+void main(){ vec4 c=texture(u_trees,v_uv); float leaf=clamp((c.a-0.43)*3.0+0.5,0.0,1.0); colour=vec4((c.rgb*v_air.a+v_air.rgb)*leaf,leaf); }'''
 SKY_VERTEX = '''#version 300 es
-in vec3 a_pos; out vec2 v_at; void main(){ v_at=a_pos.xy; gl_Position=vec4(a_pos.x*2.0-1.0,1.0-a_pos.y*2.0,0.99999,1.0); }'''
-SKY = AIR + '''in vec2 v_at; uniform vec4 u_view; uniform float u_heading; uniform mat3 u_tilt;
-void main(){ float az=radians(u_view.x+v_at.x*u_view.y-180.0), el=radians(u_view.z-(1.0-v_at.y)*u_view.w);
- vec3 p=vec3(sin(az)*cos(el),sin(el),cos(az)*cos(el))*u_tilt; float turn=atan(p.x,p.z)+u_heading;
- colour=vec4(textureLod(u_sky,vec2(fract(0.5+turn/6.2831853),(39.0-degrees(asin(clamp(p.y,-1.0,1.0))))/45.0),0.0).rgb,1.0); }'''
+precision highp float; in vec3 a_pos; uniform vec4 u_view; uniform float u_heading; uniform mat3 u_tilt; out vec2 v_at;
+vec3 way(vec2 q){ float az=radians(u_view.x+q.x*u_view.y-180.0), el=radians(u_view.z-q.y*u_view.w); return vec3(sin(az)*cos(el),sin(el),cos(az)*cos(el))*u_tilt; }
+void main(){ vec3 m=way(vec2(0.5)), p=way(a_pos.xy); float middle=atan(m.x,m.z), turn=mod(atan(p.x,p.z)-middle+3.14159265,6.2831853)-3.14159265+middle+u_heading;
+ v_at=vec2(0.5+turn/6.2831853,(39.0-degrees(asin(clamp(p.y,-1.0,1.0))))/45.0); gl_Position=vec4(a_pos.x*2.0-1.0,a_pos.y*2.0-1.0,0.99999,1.0); }'''
+SKY = HEAD + '''in vec2 v_at; uniform sampler2D u_sky; void main(){ colour=vec4(textureLod(u_sky,v_at,0.0).rgb,1.0); }'''
 
+THING_VERTEX = VIEW + '''in vec3 a_pos; in vec4 a_uv; in vec3 a_edge; out vec4 v_colour; out vec2 v_at;
+void main(){ vec2 d=a_pos.xy-u_eye.xy; float far=length(d); v_at=a_edge.xy; vec2 way=d/max(far,0.1);
+ vec3 p=a_pos+vec3(vec2(way.y,-way.x)*a_edge.x,a_edge.y)*a_edge.z; if(a_edge.z==0.0) p.z+=max(0.0,far-60.0)*0.003;       /* the ground is coarser far away: stay above it */
+ vec4 hazy=air(d/max(far,0.1),far);
+ v_colour=vec4(a_uv.rgb*hazy.a+hazy.rgb*a_uv.a,a_uv.a); gl_Position=onto_wall(seen(p)); }'''
+THING = HEAD + '''in vec4 v_colour; in vec2 v_at; void main(){ float f=1.0; if(v_at.x<5.0){ f=max(0.0,1.0-dot(v_at,v_at)); f*=f; } colour=v_colour*f; }'''
 
-def folder():
-    return Path(os.environ.get('IMMERSIVE_HELI_DIR', '/var/lib/immersive/heli'))
+LETTERS_VERTEX = '''#version 300 es
+in vec3 a_pos; in vec4 a_uv; out vec4 v_colour; void main(){ v_colour=a_uv; gl_Position=vec4(a_pos.xy,0.0,1.0); }'''
+LETTERS = HEAD + '''in vec4 v_colour; void main(){ colour=v_colour; }'''
 
 
 def tilt(pitch, roll):
@@ -79,6 +99,8 @@ def tilt(pitch, roll):
 
 
 class HeliScene(GameScene):
+    refreshes = 2                                      # an even 30 pictures a second look calmer than 45 uneven ones
+
     def __init__(self, stage, region, width=WIDTH, height=HEIGHT):
         from OpenGL import GLES3
         self.stage, self.gl, self.gl3 = stage, stage.gl, GLES3
@@ -88,28 +110,64 @@ class HeliScene(GameScene):
         self.state = self.received = None
         self.home = folder()
         self.world = json.loads((self.home / 'world.json').read_text())
-        self.ground_heights = np.fromfile(self.home / 'heights.f32', '<f4').reshape(1600, 1600)
-        self.cells = np.fromfile(self.home / 'cells.i32', '<i4')
+        self.land = Land(self.home)
+        self.floor = self.land.floor
         gl = GLES3
         self.programs = {}
-        for name, vertex, fragment in (('ground', GROUND_VERTEX, GROUND), ('trees', TREE_VERTEX, TREE), ('sky', SKY_VERTEX, SKY)):
+        for name, vertex, fragment in (('ground', GROUND_VERTEX, GROUND), ('cores', TREE_VERTEX, CORE), ('trees', TREE_VERTEX, TREE), ('things', THING_VERTEX, THING), ('sky', SKY_VERTEX, SKY)):
             program = stage._link(vertex, fragment)
+            if name == 'things':
+                self.corner = gl.glGetAttribLocation(program, 'a_edge')
             self.programs[name] = program, {n: gl.glGetUniformLocation(program, n) for n in
-                                            ('u_view', 'u_eye', 'u_heading', 'u_tilt', 'u_heights', 'u_fan', 'u_sky', 'u_ground', 'u_far', 'u_trees')}
+                                            ('u_view', 'u_eye', 'u_heading', 'u_tilt', 'u_heights', 'u_fan', 'u_sky', 'u_ground', 'u_far', 'u_trees', 'u_shapes', 'u_first')}
         self._textures()
         x, y = np.meshgrid(np.linspace(0, 1, SPOKES + 1), np.linspace(0, 1, RINGS + 1))
         fan = np.stack([x, y, 0 * x], 2).reshape(-1, 3).astype(np.float32)
         i = np.arange(len(fan)).reshape(x.shape)
         faces = np.stack([i[:-1, :-1], i[:-1, 1:], i[1:, 1:], i[:-1, :-1], i[1:, 1:], i[1:, :-1]], 2).astype(np.uint16)
         self.faces = faces.size
-        self.fan, self.index, self.square, self.trees = gl.glGenBuffers(4)
-        table = np.fromfile(self.home / 'trees.f32', '<f4').reshape(-1, 6)
+        x, y = np.meshgrid(np.linspace(0, 1, 17), np.linspace(0, 1, 11))
+        dome = np.stack([x, y, 0 * x], 2).astype(np.float32)
+        rows = [np.stack([dome[r], dome[r + 1]], 1).reshape(-1, 3) for r in range(10)]
+        dome = np.concatenate([np.concatenate([q[:1], q, q[-1:]]) for q in rows])
+        self.dome_size = len(dome)
+        self.fan, self.index, self.dome, self.cores, self.leaves, self.goods = gl.glGenBuffers(6)
+        self.things, self.standing = Things(self.floor), {}
+        self.lister, self.asked, self.listed = Lister(self.home), None, None
         for kind, buffer, data in ((gl.GL_ARRAY_BUFFER, self.fan, fan), (gl.GL_ELEMENT_ARRAY_BUFFER, self.index, faces),
-                                   (gl.GL_ARRAY_BUFFER, self.square, np.float32([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]])), (gl.GL_ARRAY_BUFFER, self.trees, table)):
+                                   (gl.GL_ARRAY_BUFFER, self.dome, dome)):
             gl.glBindBuffer(kind, buffer)
             gl.glBufferData(kind, data.nbytes, np.ascontiguousarray(data), gl.GL_STATIC_DRAW)
         gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0)
-        self._init_target(width, height)
+        # Close to a wood the picture gets a little smaller, so the flight stays even.
+        self.targets = []
+        for scale in SIZES:
+            w, h = int(width * scale), int(height * scale)
+            self._init_target(w, h)
+            self.targets.append((self.target, self.depth, self.fbo, (w, h)))
+        self.crowded, self.slow, self.pace, self.last, self.calm = False, 0, 1 / 30, None, CALM_S
+        self.sized = 0.0
+        self._size()
+        program = stage._link(LETTERS_VERTEX, LETTERS)
+        self.letters = program, gl.glGenBuffers(1)
+        self.written, self.corners_written = None, 0
+
+    def _size(self):
+        self.target, self.depth, self.fbo, self.size = self.targets[max(self.slow, int(self.crowded))]
+
+    def _keep_pace(self, now):
+        """Down to a smaller picture when the pictures come too slowly; later a careful try with the larger one."""
+        step, self.last = now - self.last if self.last is not None else 1 / 30, now
+        if step > .3:                                       # loading, not drawing
+            return
+        self.pace += (step - self.pace) * .12
+        if self.pace > SLOW and self.slow < len(SIZES) - 1 and now - self.sized > .7:
+            self.calm = min(60, self.calm * 2) if now - self.sized < 3 else CALM_S       # the last try was too early
+            self.slow, self.pace, self.sized = max(self.slow, int(self.crowded)) + 1, 1 / 30, now
+            self.slow = min(self.slow, len(SIZES) - 1)
+        elif self.slow and self.pace < SLOW and now - self.sized > self.calm:
+            self.slow, self.sized = self.slow - 1, now
+        self._size()
 
     # ---- pictures ------------------------------------------------------------
     def _texture_of(self, unit, kind, sharp=1, tiled=False, smooth=True):
@@ -166,7 +224,10 @@ class HeliScene(GameScene):
             at += w * h * many * 4
         gl.glTexParameteri(gl.GL_TEXTURE_2D_ARRAY, gl.GL_TEXTURE_MAX_LEVEL, self.world['levels'] - 1)
         self.relief = self._texture_of(5, gl.GL_TEXTURE_2D, smooth=False)
-        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_R32F, 1600, 1600, 0, gl.GL_RED, gl.GL_FLOAT, self.ground_heights)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_R32F, 1600, 1600, 0, gl.GL_RED, gl.GL_FLOAT, self.land.heights)
+        shapes = np.fromfile(self.home / 'shapes.f32', '<f4')
+        self.shapes = self._texture_of(6, gl.GL_TEXTURE_2D, smooth=False)
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RG32F, 17, len(shapes) // 34, 0, gl.GL_RG, gl.GL_FLOAT, shapes)
         gl.glActiveTexture(gl.GL_TEXTURE0)
 
     # ---- one picture -----------------------------------------------------------
@@ -188,51 +249,94 @@ class HeliScene(GameScene):
             gl.glUniform1i(at['u_heights'], 5)
         return at
 
-    def _runs(self, place, heading):
-        """Trees of the squares this projector looks at, the nearest first."""
-        half = math.radians(self.span / 2 + 3)
-        look = math.radians(self.left + self.span / 2 - 180) + heading
-        e, n = np.meshgrid((np.arange(CELLS[0]) + .5) * CELL - 700 - place[0], (np.arange(CELLS[1]) + .5) * CELL - 700 - place[1])
-        ahead, aside = e * math.sin(look) + n * math.cos(look), np.abs(e * math.cos(look) - n * math.sin(look))
-        far, slack = np.hypot(e, n), CELL * .75
-        shown = (far < TREES_TO) & (ahead > -slack) & (aside * math.cos(half) - ahead * math.sin(half) < slack)
-        which = np.flatnonzero(shown.ravel())
-        which = which[np.argsort(far.ravel()[which])]
-        first, count = self.cells[which], self.cells[which + 1] - self.cells[which]
-        return [(a, b) for a, b in zip(first.tolist(), count.tolist()) if b]
+    def _visible(self, place, heading):
+        """Hands the newest list to the graphics chip; the next one is made while pictures go on."""
+        gl, look = self.gl3, math.radians(self.left + self.span / 2 - 180) + heading
+        if not self.lister.busy and (self.listed is None or math.dist(self.asked[0], place[:2]) > 8
+                                     or abs(math.remainder(self.asked[1] - look, 2 * math.pi)) > AROUND / 4):
+            self.asked = tuple(place[:2]), look
+            self.lister.ask(*place[:2], look, math.radians(self.span / 2) + AROUND)
+        jumped = self.listed is None or math.dist(self.shown, place[:2]) > 300
+        answer = self.lister.take(wait=jumped)
+        if answer:
+            for buffer, rows in ((self.cores, answer[0]), (self.leaves, answer[1])):
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buffer)
+                gl.glBufferData(gl.GL_ARRAY_BUFFER, max(24, len(rows)), rows or None, gl.GL_STREAM_DRAW)
+            self.listed, self.shown = answer[2:], self.asked[0]
+            if self.listed[3] > CROWDED[1] or self.listed[3] < CROWDED[0]:
+                self.crowded = self.listed[3] > CROWDED[1]
+        return self.listed
 
     def draw(self, clock_ns):
-        gl, (w, h) = self.gl3, self.size
+        gl = self.gl3
+        self._keep_pace(time.monotonic())
+        if self.state is not None:
+            ahead = max(0.0, min(.25, (clock_ns - self.state['t']) / 1e9))
+            view = self.eye(ahead)
+            solid, soft = self._goods(view, ahead)
+            trees = self._visible(*view[:2])
+        w, h = self.size
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo)
         gl.glViewport(0, 0, w, h)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         if self.state is not None:
-            self._outside(*self.eye(max(0.0, min(.25, (clock_ns - self.state['t']) / 1e9))))
+            self._outside(*view, trees, solid, soft)
+            self._write(self.state.get('texts', []), self.state.get('dial'))
         self._present()
 
-    def _outside(self, place, heading, pitch, roll):
+    def _goods(self, view, ahead):
+        """Puts what belongs to the mission into buffers: parts as (buffer, first corner, corners), solid ones and soft ones."""
+        gl, look = self.gl3, math.radians(self.left + self.span / 2 - 180) + view[1]
+        place, moving, solid = view[0], [], []
+        for thing in self.state.get('things', ()):
+            e, n = thing[1] - place[0], thing[2] - place[1]
+            far = math.hypot(e, n)
+            wide = math.atan2(45, max(1, far - 20))                      # nothing for walls that cannot show it
+            if far > 60 and thing[0] != 'aim' and abs(math.remainder(math.atan2(e, n) - look, 2 * math.pi)) > math.radians(self.span / 2 + 8) + wide:
+                continue
+            if thing[0] in ('pad', 'pond', 'fold'):
+                if thing[0] not in self.standing:
+                    data = self.things.standing(thing)
+                    buffer = int(gl.glGenBuffers(1))
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buffer)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, data.nbytes, data, gl.GL_STATIC_DRAW)
+                    self.standing[thing[0]] = buffer, 0, len(data)
+                solid.append(self.standing[thing[0]])
+            else:
+                moving.append(thing)
+        if not moving:
+            return solid, []
+        parts = self.things.build(moving, self.state['s'] + ahead, ahead, place)
+        data = np.concatenate(parts)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.goods)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, max(40, data.nbytes), data if len(data) else None, gl.GL_STREAM_DRAW)
+        first = len(parts[0])
+        return solid + [(self.goods, 0, first)], [(self.goods, first, len(data) - first)]
+
+    def _draw_goods(self, parts, place, heading, lean):
+        gl = self.gl3
+        if not any(count for _, _, count in parts):
+            return
+        self._use('things', place, heading, lean)
+        for buffer, first, count in parts:
+            if count:
+                for index, size, offset in ((0, 3, 0), (1, 4, 12), (self.corner, 3, 28)):
+                    self._corners(index, buffer, size, 40, offset)
+                gl.glDrawArrays(gl.GL_TRIANGLES, first, count)
+        for index in (1, self.corner):
+            gl.glDisableVertexAttribArray(index)
+
+    def _outside(self, place, heading, pitch, roll, trees, solid=(), soft=()):
         gl, lean = self.gl3, tilt(pitch, roll)
         for unit, kind, texture in ((1, gl.GL_TEXTURE_2D_ARRAY, self.stack), (2, gl.GL_TEXTURE_2D, self.outer), (3, gl.GL_TEXTURE_2D, self.sky),
-                                    (4, gl.GL_TEXTURE_2D_ARRAY, self.atlas), (5, gl.GL_TEXTURE_2D, self.relief)):
+                                    (4, gl.GL_TEXTURE_2D_ARRAY, self.atlas), (5, gl.GL_TEXTURE_2D, self.relief), (6, gl.GL_TEXTURE_2D, self.shapes)):
             gl.glActiveTexture(gl.GL_TEXTURE0 + unit)
             gl.glBindTexture(kind, texture)
         gl.glEnable(gl.GL_DEPTH_TEST)
-        gl.glDepthFunc(gl.GL_LEQUAL)
-        at = self._use('trees', place, heading, lean)
-        gl.glUniform1i(at['u_trees'], 4)
-        self._corners(2, self.square, 2, 12, 0)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.trees)
-        for index in (0, 1):
-            gl.glEnableVertexAttribArray(index)
-            gl.glVertexAttribDivisor(index, 1)
-        for first, count in self._runs(place, heading):
-            gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 24, ctypes.c_void_p(first * 24))
-            gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 24, ctypes.c_void_p(first * 24 + 12))
-            gl.glDrawArraysInstanced(gl.GL_TRIANGLE_STRIP, 0, 4, count)
-        for index in (0, 1):
-            gl.glVertexAttribDivisor(index, 0)
-        gl.glDisableVertexAttribArray(1)
-        gl.glDisableVertexAttribArray(2)
+        gl.glDepthFunc(gl.GL_LESS)
+        cores, near, leaves, near_leaves = trees
+        self._trees('cores', self.cores, ((0, 10, 0, near), (1, 4, near, cores)), place, heading, lean)
+        self._draw_goods(solid, place, heading, lean)
         at = self._use('ground', place, heading, lean)
         gl.glUniform1i(at['u_ground'], 1)
         gl.glUniform1i(at['u_far'], 2)
@@ -244,11 +348,40 @@ class HeliScene(GameScene):
         gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.index)
         gl.glDrawElements(gl.GL_TRIANGLES, self.faces, gl.GL_UNSIGNED_SHORT, ctypes.c_void_p(0))
         gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0)
+        gl.glDepthFunc(gl.GL_LEQUAL)
         self._use('sky', place, heading, lean)
-        self._corners(0, self.square, 3, 12, 0)
-        gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+        self._corners(0, self.dome, 3, 12, 0)
+        gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, self.dome_size)
+        gl.glDepthFunc(gl.GL_LESS)
+        gl.glDepthMask(False)
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA)
+        self._trees('trees', self.leaves, ((-1, 4, 0, leaves - near_leaves), (9, 8, leaves - near_leaves, leaves)), place, heading, lean)
+        self._draw_goods(soft, place, heading, lean)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glDepthMask(True)
         gl.glDisable(gl.GL_DEPTH_TEST)
         gl.glActiveTexture(gl.GL_TEXTURE0)
+
+    def _trees(self, name, buffer, parts, place, heading, lean):
+        """parts: shape, number of corners, first and last tree"""
+        gl = self.gl3
+        self._corners(0, buffer, 3, 24, 0)
+        self._corners(1, buffer, 3, 24, 12)
+        at = self._use(name, place, heading, lean)
+        gl.glUniform1i(at['u_trees'], 4)
+        gl.glUniform1i(at['u_shapes'], 6)
+        for index in (0, 1):
+            gl.glVertexAttribDivisor(index, 1)
+        for shape, corners, start, end in parts:
+            if end > start:
+                gl.glUniform1i(at['u_first'], shape)
+                for index, offset in ((0, 0), (1, 12)):
+                    gl.glVertexAttribPointer(index, 3, gl.GL_FLOAT, False, 24, ctypes.c_void_p(start * 24 + offset))
+                gl.glDrawArraysInstanced(gl.GL_TRIANGLE_FAN if shape >= 0 else gl.GL_TRIANGLE_STRIP, 0, corners, end - start)
+        for index in (0, 1):
+            gl.glVertexAttribDivisor(index, 0)
+        gl.glDisableVertexAttribArray(1)
 
     def _corners(self, index, buffer, size, stride, offset):
         gl = self.gl3
@@ -256,18 +389,59 @@ class HeliScene(GameScene):
         gl.glEnableVertexAttribArray(index)
         gl.glVertexAttribPointer(index, size, gl.GL_FLOAT, False, stride, ctypes.c_void_p(offset))
 
-    def floor(self, e, n):
-        """Height of the ground (or of the treetops outside the middle)."""
-        x, y = min(1597.9, max(0, (e - WEST) / 10 - .5)), min(1597.9, max(0, (NORTH - n) / 10 - .5))
-        i, j, g = int(y), int(x), self.ground_heights
-        u, v = x - j, y - i
-        return float((g[i, j] * (1 - u) + g[i, j + 1] * u) * (1 - v) + (g[i + 1, j] * (1 - u) + g[i + 1, j + 1] * u) * v)
+    def _write(self, texts, winch=None):
+        """Lines on the walls: text, direction, height, size in degrees, colour. Built anew only when they change."""
+        gl = self.gl3
+        key = json.dumps([texts, winch])
+        program, buffer = self.letters
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buffer)
+        if key != self.written:
+            self.written, boxes = key, []
+            for text, wall, y, size, colour in texts:
+                x = (wall - self.left + 180) % 360 - 180 if self.span < 180 else wall - self.left
+                dot, wide = size / 7, (len(text) * 6 - 1) * size / 7
+                if x + wide / 2 < -2 or x - wide / 2 > self.span + 2:
+                    continue
+                left, top = x - wide / 2, y + size / 2
+                boxes.append((left - dot * 3, top + dot * 2.2, left + wide + dot * 3, top - size - dot * 2.2, 0, 0, 0, .5))
+                for i, char in enumerate(text):
+                    for col, bits in enumerate(FONT.get(char, FONT[' '])):
+                        for row in range(8):
+                            if bits >> row & 1:
+                                a, b = left + (i * 6 + col) * dot, top - row * dot
+                                boxes.append((a, b, a + dot * 1.03, b - dot * 1.03, *COLOURS[colour][:3], 1))
+            if winch:                                            # on the front wall, below the orders
+                x = 180 - self.left if self.span >= 180 else (180 - self.left + 180) % 360 - 180
+                if -8 < x < self.span + 8:
+                    boxes += [(x + a, b - 6, x + c, d - 6, *rgba) for a, b, c, d, *rgba in dial(*winch)]
+            v = np.array(boxes, np.float32).reshape(-1, 8)
+            corners = v[:, [0, 1, 2, 1, 2, 3, 0, 1, 2, 3, 0, 3]].reshape(-1, 6, 2)
+            data = np.concatenate([corners, np.repeat(v[:, None, 4:], 6, 1)], 2).reshape(-1, 6)
+            data[:, 0] = data[:, 0] / self.span * 2 - 1
+            data[:, 1] = (self.top - data[:, 1]) / self.height * 2 - 1
+            self.corners_written = len(data)
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, max(24, data.nbytes), data if len(data) else None, gl.GL_DYNAMIC_DRAW)
+        if self.corners_written:
+            gl.glUseProgram(program)
+            gl.glEnable(gl.GL_BLEND)
+            gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+            for index, size, offset in ((0, 2, 0), (1, 4, 8)):
+                gl.glEnableVertexAttribArray(index)
+                gl.glVertexAttribPointer(index, size, gl.GL_FLOAT, False, 24, ctypes.c_void_p(offset))
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, self.corners_written)
+            gl.glDisableVertexAttribArray(1)
+            gl.glDisable(gl.GL_BLEND)
 
     def close(self):
         gl = self.gl3
-        gl.glDeleteTextures(6, [self.stack, self.outer, self.sky, self.atlas, self.relief, self.target])
-        gl.glDeleteBuffers(4, [self.fan, self.index, self.square, self.trees])
-        gl.glDeleteFramebuffers(1, [self.fbo])
-        gl.glDeleteRenderbuffers(1, [self.depth])
-        for program, _ in self.programs.values():
+        self.lister.close()
+        gl.glDeleteTextures(6, [self.shapes, self.stack, self.outer, self.sky, self.atlas, self.relief])
+        for target, depth, fbo, _ in self.targets:
+            gl.glDeleteTextures(1, [target])
+            gl.glDeleteFramebuffers(1, [fbo])
+            gl.glDeleteRenderbuffers(1, [depth])
+        for buffer, _, _ in self.standing.values():
+            gl.glDeleteBuffers(1, [buffer])
+        gl.glDeleteBuffers(7, [self.goods, self.fan, self.index, self.dome, self.cores, self.leaves, self.letters[1]])
+        for program in (self.letters[0], *(p for p, _ in self.programs.values())):
             gl.glDeleteProgram(program)
